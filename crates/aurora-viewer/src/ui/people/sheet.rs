@@ -1,3 +1,18 @@
+// Original copyright notices of the code this file ports or follows, from the
+// Second Life viewer and Firestorm sources (indra/):
+//   newview/fspanelcontactsets.cpp, newview/fspanelcontactsets.h
+//     (C) 2013 Cinder Roxley @ Second Life
+//     Boost Software License 1.0
+//   newview/llavataractions.cpp, newview/llavataractions.h,
+//   newview/llinspectavatar.cpp, newview/llinspectavatar.h
+//     Copyright (C) 2010, Linden Research, Inc.
+//     originally LGPL 2.1 only
+// Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
+// Project, Inc. Translated to Rust and modified by the Aurora Viewer
+// contributors from October 2026 on (dates in the Git history). LGPL 2.1 code
+// is distributed here under GPL-3.0-or-later.
+// See NOTICE.md.
+
 //! The sheet of a person at the right of People (the mock-up's "fiche"):
 //! who they are, the actions of the avatar menu as buttons, the rights of a
 //! friendship (the ones we grant, changed with a switch as the contact
@@ -78,9 +93,9 @@ const TOGGLE: f32 = super::rows::TOOLBAR_H;
 /// Where a sheet that cannot be closed (the one Conversations › Contacts
 /// keeps beside its list) has its collapse button: in its top right corner,
 /// out of the head's padding, on the very spot of the expand button that
-/// ends the list's toolbar once the sheet is collapsed (the toolbar's row,
-/// flush with the pane's right edge): the button does not move under the
-/// pointer that used it.
+/// ends the list's first line once the sheet is collapsed (the line of the
+/// Friends and Groups pills, flush with the pane's right edge): the button
+/// does not move under the pointer that used it.
 pub(super) fn toggle_ui(ui: &mut egui::Ui, sheet: Rect) -> egui::Ui {
     let rect = Rect::from_min_size(Pos2::new(sheet.right() - TOGGLE, sheet.top()), Vec2::splat(TOGGLE));
     ui.new_child(
