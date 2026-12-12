@@ -5913,11 +5913,12 @@ impl Scene {
     /// What to draw of a square of land to survey it from above: its terrain
     /// and the solid faces of what stands on it. Not what moves, the avatars
     /// nor what they wear. None while the shape of one of its objects is
-    /// still to come.
+    /// still to come, if it `wait`s for them.
     pub fn survey(
         &self,
         world: &World,
         ((cell_x, cell_y), (square_x, square_y)): crate::far_terrain::survey::Place,
+        wait: bool,
         tag: u64,
         reply: std::sync::mpsc::Sender<aurora_render::far_survey::Picture>,
     ) -> Option<aurora_render::far_survey::Survey> {
@@ -5984,9 +5985,21 @@ impl Scene {
             }
             // an object of the square whose shape is not made yet: the
             // square is tried again later, not kept without it (avatars and
-            // what they wear, left out above, hold nothing back)
-            if g.geom.is_none() && g.stand_in.is_none() && g.wanted_geom.is_some_and(|k| !self.geom_failed(&k)) {
-                return None;
+            // what they wear, left out above, hold nothing back); not for a
+            // shape that will never come (a mesh that failed to download, a
+            // sculpt map that is unavailable: the same tests as the avatars'
+            // loading, scene/loading.rs)
+            if wait && g.geom.is_none() && g.stand_in.is_none() {
+                let coming = match g.wanted_geom {
+                    None => false,
+                    Some(k) if self.geom_failed(&k) => false,
+                    Some(GeomKey::Mesh { id, .. }) => !self.meshes.failed(&id),
+                    Some(GeomKey::Sculpt { .. }) => !g.sculpt_wait.is_some_and(|t| self.textures.is_unavailable(&t)),
+                    Some(_) => true,
+                };
+                if coming {
+                    return None;
+                }
             }
             // (blended faces too, their see-through parts left out by the
             // survey's shader: roads and decals are often blended)

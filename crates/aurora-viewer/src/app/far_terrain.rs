@@ -4,7 +4,7 @@
 use super::*;
 use crate::far_terrain::objects::{Limits, Step};
 use crate::far_terrain::{self, Input};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 impl App {
     /// The grid's name for what is kept of its regions, None in the demo.
@@ -197,15 +197,23 @@ impl App {
         // a square whose objects changed since it was pictured (only those
         // wholly within the draw distance: all of their objects are there,
         // wherever the user stands)
+        // (the objects walked only while a square in range is still to be
+        // compared this visit, or the squares in range changed: most of the
+        // time, nothing)
         if whole && far.prints_due(std::time::Instant::now()) {
             let reach = self.scene.draw_distance * 0.9;
-            far.square_prints(square_prints(&self.world, self.camera.position, reach), std::time::Instant::now());
+            if let Some(places) = squares_in_reach(&self.world, self.camera.position, reach)
+                && far.prints_needed(&places)
+            {
+                far.square_prints(square_prints(&self.world, &places), std::time::Instant::now());
+            }
         }
-        // (a square whose objects are still loading is tried again later)
+        // (a square whose objects are still loading is tried again later,
+        // after the others, and taken without them once put off too often)
         let survey = far.take_survey().and_then(|(tag, place, reply)| {
-            let survey = self.scene.survey(&self.world, place, tag, reply);
+            let survey = self.scene.survey(&self.world, place, far.survey_waits(place), tag, reply);
             if survey.is_none() {
-                far.survey_not_ready(tag);
+                far.survey_not_ready(tag, std::time::Instant::now());
             }
             survey.map(std::sync::Arc::new)
         });
@@ -218,30 +226,56 @@ impl App {
     }
 }
 
-/// The prints of the squares wholly within `reach` of `eye` (the main
-/// region's metres; a square partly beyond it would have some of its
-/// objects loaded or not as the user moves, and a print that changes with
-/// them): their objects, but those that move by
-/// themselves (physical, temporary) and the attachments
-/// (`survey::object_print`).
-fn square_prints(world: &World, eye: Vec3, reach: f32) -> HashMap<far_terrain::survey::Place, u64> {
+/// The square of a place (global metres).
+fn square_at(g: (f64, f64)) -> Option<far_terrain::survey::Place> {
+    use far_terrain::survey::SQUARE;
+    let (cx, cy) = ((g.0 / 256.0).floor(), (g.1 / 256.0).floor());
+    let (sx, sy) = (
+        (((g.0 - cx * 256.0) / SQUARE as f64) as u32).min(3),
+        (((g.1 - cy * 256.0) / SQUARE as f64) as u32).min(3),
+    );
+    (cx >= 0.0 && cy >= 0.0).then_some(((cx as u32, cy as u32), (sx, sy)))
+}
+
+/// The squares wholly within `reach` of `eye` (the main region's metres;
+/// a square partly beyond it would have some of its objects loaded or not
+/// as the user moves, and a print that changes with them). None before
+/// the main region is known.
+fn squares_in_reach(world: &World, eye: Vec3, reach: f32) -> Option<HashSet<far_terrain::survey::Place>> {
+    use far_terrain::survey::SQUARE;
+    let (ox, oy) = world.main_origin()?;
+    let eye_g = (ox as f64 + eye.x as f64, oy as f64 + eye.y as f64);
+    let steps = (reach / SQUARE).ceil() as i32 + 1;
+    let mut places = HashSet::new();
+    for dx in -steps..=steps {
+        for dy in -steps..=steps {
+            let g = (eye_g.0 + dx as f64 * SQUARE as f64, eye_g.1 + dy as f64 * SQUARE as f64);
+            let Some(place @ ((cx, cy), (sx, sy))) = square_at(g) else {
+                continue;
+            };
+            let (x0, y0) = (
+                cx as f64 * 256.0 + sx as f64 * SQUARE as f64,
+                cy as f64 * 256.0 + sy as f64 * SQUARE as f64,
+            );
+            let far = |lo: f64, eye: f64| (lo - eye).abs().max((lo + SQUARE as f64 - eye).abs());
+            if far(x0, eye_g.0).hypot(far(y0, eye_g.1)) <= reach as f64 {
+                places.insert(place);
+            }
+        }
+    }
+    Some(places)
+}
+
+/// The prints of `places` (`squares_in_reach`): their objects, but those
+/// that move by themselves (physical, temporary) and the attachments
+/// (`survey::object_print`). A square with nothing on it has a print too:
+/// what is removed counts.
+fn square_prints(world: &World, places: &HashSet<far_terrain::survey::Place>) -> HashMap<far_terrain::survey::Place, u64> {
     use crate::build::edits::{FLAGS_TEMPORARY_ON_REZ, FLAGS_USE_PHYSICS};
-    use far_terrain::survey::{SQUARE, object_print};
-    let mut prints = HashMap::new();
+    use far_terrain::survey::object_print;
+    let mut prints: HashMap<_, u64> = places.iter().map(|p| (*p, 0)).collect();
     let Some((ox, oy)) = world.main_origin() else {
         return prints;
-    };
-    let eye_g = (ox as f64 + eye.x as f64, oy as f64 + eye.y as f64);
-    let near = |g: (f64, f64)| -> Option<far_terrain::survey::Place> {
-        let (cx, cy) = ((g.0 / 256.0).floor(), (g.1 / 256.0).floor());
-        let (sx, sy) = (
-            (((g.0 - cx * 256.0) / SQUARE as f64) as u32).min(3),
-            (((g.1 - cy * 256.0) / SQUARE as f64) as u32).min(3),
-        );
-        let (x0, y0) = (cx * 256.0 + sx as f64 * SQUARE as f64, cy * 256.0 + sy as f64 * SQUARE as f64);
-        let far = |lo: f64, eye: f64| (lo - eye).abs().max((lo + SQUARE as f64 - eye).abs());
-        let d = far(x0, eye_g.0).hypot(far(y0, eye_g.1));
-        (d <= reach as f64 && cx >= 0.0 && cy >= 0.0).then_some(((cx as u32, cy as u32), (sx, sy)))
     };
     for (_, o) in world.objects.iter() {
         if o.pcode != aurora_prim::params::LL_PCODE_VOLUME || o.update_flags & (FLAGS_USE_PHYSICS | FLAGS_TEMPORARY_ON_REZ) != 0 {
@@ -262,18 +296,8 @@ fn square_prints(world: &World, eye: Vec3, reach: f32) -> HashMap<far_terrain::s
             continue;
         };
         let g = (ox as f64 + (off.x + local.x) as f64, oy as f64 + (off.y + local.y) as f64);
-        if let Some(place) = near(g) {
-            let print: &mut u64 = prints.entry(place).or_default();
+        if let Some(print) = square_at(g).and_then(|place| prints.get_mut(&place)) {
             *print = print.wrapping_add(object_print(g, z, o.scale.to_array()));
-        }
-    }
-    // (a square with nothing on it has a print too: what is removed counts)
-    for dx in -4..=4 {
-        for dy in -4..=4 {
-            let g = (eye_g.0 + dx as f64 * SQUARE as f64, eye_g.1 + dy as f64 * SQUARE as f64);
-            if let Some(place) = near(g) {
-                prints.entry(place).or_default();
-            }
         }
     }
     prints

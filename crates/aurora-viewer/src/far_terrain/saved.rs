@@ -4,7 +4,8 @@
 //!
 //! The files are named by a hash of grid and region (heights.rs `path`), so
 //! the list is made by reading each heights file's header (a survey file's
-//! for the maps' pictures kept without far land), in the background. Everything goes through `crate::cache`.
+//! for the maps' pictures kept without far land), in the background.
+//! Everything goes through `crate::cache`.
 
 use super::heights::{self, Cell};
 use std::path::{Path, PathBuf};
@@ -49,14 +50,16 @@ pub fn read(dir: &Path, grid: &str) -> Vec<Saved> {
         })
         .collect();
     // the maps' own pictures, kept without far land: a survey file alone
-    let listed: std::collections::HashSet<Cell> = out.iter().map(|r| r.cell).collect();
+    // (those of the regions listed above skipped before they are read)
+    let listed: std::collections::HashSet<PathBuf> = out.iter().map(|r| heights::path(dir, grid, r.cell, EXTENSIONS[2])).collect();
     out.extend(
         crate::cache::files(dir, "terrain", EXTENSIONS[2])
             .into_iter()
+            .filter(|(file, _)| !listed.contains(file))
             .filter_map(|(file, len)| {
                 let data = crate::cache::read(&file).ok()?;
                 let (mark, cell, seen) = super::survey::survey_header(&data)?;
-                if mark != key || listed.contains(&cell) || heights::path(dir, grid, cell, EXTENSIONS[2]) != file {
+                if mark != key || heights::path(dir, grid, cell, EXTENSIONS[2]) != file {
                     return None;
                 }
                 let objects = crate::cache::size(heights::path(dir, grid, cell, EXTENSIONS[1]));

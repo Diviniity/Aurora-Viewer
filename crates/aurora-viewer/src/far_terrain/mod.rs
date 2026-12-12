@@ -418,8 +418,14 @@ impl FarTerrain {
 
     /// The square asked for could not be surveyed now: its objects are
     /// still loading (`Scene::survey`).
-    pub fn survey_not_ready(&mut self, tag: u64) {
-        self.rounds.not_ready(tag);
+    pub fn survey_not_ready(&mut self, tag: u64, now: Instant) {
+        self.rounds.not_ready(tag, now);
+    }
+
+    /// Whether the survey of a square waits for the shapes of its objects
+    /// still to come (not once it was put off too often).
+    pub fn survey_waits(&self, place: Place) -> bool {
+        self.rounds.waits(place)
     }
 
     /// Seed what was seen of a region (the demo's).
@@ -663,7 +669,7 @@ impl FarTerrain {
                 let _ = tx.send((epoch, (cell, square), parts, survey));
             });
         }
-        if !input.survey {
+        if !input.survey || !self.rounds.due(now) {
             return;
         }
         // for the maps alone, what is kept of the regions around (read now,
@@ -743,7 +749,6 @@ impl FarTerrain {
         self.epoch += 1;
     }
 
-    /// Once a frame while on. None: nothing to draw yet.
     /// Whether the squares' objects are to be compared now: every
     /// `survey::PRINTS_EVERY`, while squares are surveyed.
     pub fn prints_due(&mut self, now: Instant) -> bool {
@@ -752,6 +757,16 @@ impl FarTerrain {
         }
         self.next_prints = Some(now + survey::PRINTS_EVERY);
         true
+    }
+
+    /// Whether the squares in range (`places`) need their objects' prints
+    /// now: one of them is still to be compared this visit, or they are not
+    /// those of the last prints (one came in range, one left it).
+    pub fn prints_needed(&self, places: &HashSet<Place>) -> bool {
+        places.len() != self.prints.len()
+            || places
+                .iter()
+                .any(|p| !self.prints.contains_key(p) || !self.checked.contains(p) && !self.changed.contains(p))
     }
 
     /// The objects of the squares around now, a print of each
@@ -837,6 +852,7 @@ impl FarTerrain {
         self.survey_epoch += 1;
     }
 
+    /// Once a frame while on. None: nothing to draw yet.
     pub fn update(&mut self, world: &mut World, input: &Input) -> Option<FarFrame> {
         let origin = world.main_origin()?;
         let now = Instant::now();
@@ -1435,6 +1451,25 @@ mod tests {
         far.square_prints(HashMap::from([(now, 4), (before, 6)]), at(2100));
         assert_eq!(far.surveys.get((7, 7)).flatten().map(|s| s.prints[0]), Some(4));
         assert_eq!(far.changed, HashSet::from([before]));
+    }
+
+    #[test]
+    fn the_objects_are_walked_only_while_a_square_in_range_is_to_be_compared() {
+        let mut far = FarTerrain::new(None);
+        let t0 = Instant::now();
+        let (a, b) = (((3, 3), (0, 0)), ((3, 3), (1, 0)));
+        let both = HashSet::from([a, b]);
+        assert!(far.prints_needed(&both), "nothing printed yet");
+        far.square_prints(HashMap::from([(a, 1), (b, 1)]), t0);
+        assert!(far.prints_needed(&both), "not compared yet");
+        far.checked.extend([a, b]);
+        assert!(!far.prints_needed(&both), "both compared this visit");
+        assert!(far.prints_needed(&HashSet::from([a])), "one left the range");
+        assert!(far.prints_needed(&HashSet::from([a, b, ((3, 3), (2, 0))])), "one came in range");
+        // (one waiting for its picture again needs nothing more)
+        far.checked.remove(&b);
+        far.changed.insert(b);
+        assert!(!far.prints_needed(&both));
     }
     use aurora_render::far_terrain::PICTURE;
 

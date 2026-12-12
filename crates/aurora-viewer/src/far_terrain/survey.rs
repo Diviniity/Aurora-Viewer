@@ -594,6 +594,14 @@ impl Rounds {
         }
     }
 
+    /// Whether `next` may ask for a square now: none asked and waited for,
+    /// and the time between two rounds passed (what it needs is made only
+    /// then, not at every frame).
+    pub fn due(&self, now: Instant) -> bool {
+        let waiting = self.asked.is_some_and(|(_, _, _, t)| now.duration_since(t) <= LOST);
+        !waiting && self.last.is_none_or(|t| now.duration_since(t) >= BETWEEN)
+    }
+
     /// The next square to survey: its number, its place and its parts.
     pub fn next(&mut self, a: &Around) -> Option<(u64, Place, u16)> {
         if self.asked.is_some_and(|(_, _, _, t)| a.now.duration_since(t) > LOST) {
@@ -714,12 +722,23 @@ impl Rounds {
     }
 
     /// The square just asked for could not be surveyed now (its objects
-    /// still loading): another round soon, without waiting for it to
-    /// settle again.
-    pub fn not_ready(&mut self, tag: u64) {
-        if self.asked.is_some_and(|(t, _, _, _)| t == tag) {
+    /// still loading): put off like a survey of no use, so that the other
+    /// settled squares go first instead of this one again at each round;
+    /// once the patience for it is spent, it is taken without what is
+    /// still to come (`waits`).
+    pub fn not_ready(&mut self, tag: u64, now: Instant) {
+        if let Some((t, place, parts, _)) = self.asked
+            && t == tag
+        {
             self.asked = None;
+            self.put_off(place, parts, now);
         }
+    }
+
+    /// Whether a survey of the square still waits for the shapes of its
+    /// objects to come: not once it was put off `PATIENCE` times.
+    pub fn waits(&self, place: Place) -> bool {
+        self.tries.get(&place).is_none_or(|t| *t < PATIENCE)
     }
 
     /// A square's survey was kept.
@@ -1155,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn a_square_not_ready_is_tried_again_soon_and_stale_parts_go() {
+    fn a_square_not_ready_is_tried_again_once_settled_and_stale_parts_go() {
         let land = HashMap::from([((1000, 1000), [u32::MAX; 2])]);
         let kept = HashMap::from([((1000, 1000), Some([0u16; 16]))]);
         let start = Instant::now();
@@ -1171,12 +1190,25 @@ mod tests {
         let mut rounds = Rounds::default();
         rounds.next(&a(0));
         let (tag, place, parts) = rounds.next(&a(20)).expect("settled");
-        rounds.not_ready(tag);
-        let (mut tag, again, _) = rounds.next(&a(22)).expect("asked again, not settled again");
+        assert!(rounds.waits(place));
+        rounds.not_ready(tag, start + Duration::from_secs(20));
+        assert_eq!(rounds.next(&a(22)), None, "put off until settled again");
+        let (mut tag, again, _) = rounds.next(&a(32)).expect("asked again once settled");
         assert_eq!(again, place);
-        // put off three times for its textures: then taken as it is, until kept
-        let mut t = 22;
-        for spent in [false, false, false, true] {
+        // put off three times for the shapes of its objects: then taken
+        // without them
+        let mut out = Rounds::default();
+        out.next(&a(0));
+        for t in [20, 40, 60] {
+            let (tag, _, _) = out.next(&a(t)).expect("asked");
+            assert!(out.waits(place), "at {t}");
+            out.not_ready(tag, start + Duration::from_secs(t));
+        }
+        assert!(!out.waits(place));
+        let mut t = 32;
+        // put off for its textures (the round not ready counted): taken as
+        // it is at the third, until kept
+        for spent in [false, false, true] {
             let (_, _, was) = rounds.back(tag, start + Duration::from_secs(t)).expect("back");
             assert_eq!(was, spent, "at {t}");
             rounds.put_off(place, parts, start + Duration::from_secs(t));
@@ -1207,5 +1239,28 @@ mod tests {
         };
         assert_eq!(survey.fresh_parts(now, six), [3; 16], "an hour old");
         assert_eq!(survey.fresh_parts(now + six.as_secs(), six), [0; 16], "past the safety net");
+    }
+
+    #[test]
+    fn a_square_never_ready_does_not_hold_back_the_others() {
+        let land = HashMap::from([((1000, 1000), [u32::MAX; 2])]);
+        let kept = HashMap::from([((1000, 1000), Some([0u16; 16]))]);
+        let start = Instant::now();
+        let a = |secs: u64| Around {
+            now: start + Duration::from_secs(secs),
+            eye: (256_000.0 + 32.0, 256_000.0 + 32.0),
+            over_sea: 2.0,
+            draw_distance: 120.0,
+            land: &land,
+            quiet: true,
+            kept: Some(&kept),
+        };
+        let mut rounds = Rounds::default();
+        rounds.next(&a(0));
+        let (tag, nearest, _) = rounds.next(&a(20)).expect("settled");
+        assert_eq!(nearest, ((1000, 1000), (0, 0)));
+        rounds.not_ready(tag, start + Duration::from_secs(20));
+        let (_, other, _) = rounds.next(&a(22)).expect("another square meanwhile");
+        assert_ne!(other, nearest);
     }
 }
