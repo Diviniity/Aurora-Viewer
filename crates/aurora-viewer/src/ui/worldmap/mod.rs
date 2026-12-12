@@ -1017,6 +1017,11 @@ impl WorldMapUi {
                         t.push('\n');
                         t.push_str(f);
                     }
+                    // how much of it the detailed map has pictured so far
+                    if let Some(percent) = tiles.surveys.pictured(key) {
+                        t.push('\n');
+                        t.push_str(&aurora_i18n::tr!("ui-map-detail-pictured", percent = percent));
+                    }
                     t
                 })
             };
@@ -1738,6 +1743,13 @@ fn draw_level(
             match tiles.get(level, gx, gy, load) {
                 Ok(t) => proj.paint_tile(painter, t.id(), x, y, tile_m),
                 Err(missing) => complete &= missing,
+            }
+            // the viewer's own picture over the region's tile, where it
+            // surveyed (MapSettings::mini_surveyed)
+            if level == 1
+                && let Some(t) = tiles.surveys.get((gx, gy))
+            {
+                proj.paint_tile(painter, t, x, y, tile_m);
             }
             x += tile_m;
         }

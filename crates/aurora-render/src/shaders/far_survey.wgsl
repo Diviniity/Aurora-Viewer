@@ -48,7 +48,10 @@ fn fs_survey_object(in: VsOut) -> SurveyOut {
     let m = eval_material(in, true);
     let base = max(textureLoad(survey_ground, vec2<i32>(in.clip.xy), 0).x, survey.y);
     var out: SurveyOut;
-    let masked = (rec.flags.x & FLAG_ALPHA_MASK) != 0u && m.color.a < rec.params.w;
+    // (a blended face, a road's or a decal's, where it is at least half
+    // opaque: glass and what is see-through stay out)
+    let masked = ((rec.flags.x & FLAG_ALPHA_MASK) != 0u && m.color.a < rec.params.w)
+        || ((rec.flags.x & FLAG_ALPHA_BLEND) != 0u && m.color.a < 0.5);
     if (!masked && in.world_pos.z <= base + survey.x) {
         out.color = vec4<f32>(m.color.rgb, select(1.0, 0.0, rez_still_grey(rec)));
         out.height = in.world_pos.z;

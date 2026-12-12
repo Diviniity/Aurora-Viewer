@@ -1448,7 +1448,77 @@ pub fn volume_percent(volume: f32) -> i32 {
 
 const VOICE_ROW_H: f32 = 28.0;
 const VOICE_PERCENT_W: f32 = 38.0;
+/// The typeable percentage of `percent_slider`.
+const PERCENT_FIELD_W: f32 = 46.0;
 const VOICE_BUTTON: f32 = 20.0;
+
+/// A setting from 0 to 1 as a menu row: its icon, a slider and its
+/// percentage, which a click opens for typing, `tip` on hover. Using it
+/// leaves the menu open. Whether it changed.
+pub fn percent_slider(ui: &mut Ui, p: &Palette, icon: &str, tip: &str, value: &mut f32) -> bool {
+    let natural = MIN_W + 40.0;
+    let w = if ui.is_sizing_pass() {
+        natural
+    } else {
+        ui.available_width().max(natural)
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, VOICE_ROW_H), Sense::hover());
+    let (key, frame) = (
+        keep_open_id(ui.layer_id()),
+        ui.ctx().cumulative_frame_nr_for(egui::ViewportId::ROOT),
+    );
+    ui.ctx().data_mut(|d| d.insert_temp(key, (frame, rect)));
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.left_center() + Vec2::new(PAD + ICON * 0.5, 0.0), Vec2::splat(ICON));
+    paint_icon(ui.painter(), icon, icon_rect, p.violet_light);
+    let percent = egui::Rect::from_min_max(
+        egui::pos2(rect.right() - PAD - PERCENT_FIELD_W, rect.top()),
+        egui::pos2(rect.right() - PAD, rect.bottom()),
+    );
+    let slider = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + PAD + ICON + PAD, rect.top()),
+        egui::pos2(percent.left() - PAD, rect.bottom()),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("percent_slider", icon))
+            .max_rect(slider)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    child.spacing_mut().slider_width = slider.width();
+    let mut v = value.clamp(0.0, 1.0);
+    let mut changed = child
+        .add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false).trailing_fill(true))
+        .on_hover_text(tip)
+        .changed();
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("percent_field", icon))
+            .max_rect(percent)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    let mut whole = (v * 100.0).round();
+    if child
+        .add(
+            egui::DragValue::new(&mut whole)
+                .range(0.0..=100.0)
+                .speed(1.0)
+                .max_decimals(0)
+                .suffix(" %"),
+        )
+        .on_hover_text(tip)
+        .changed()
+    {
+        v = whole / 100.0;
+        changed = true;
+    }
+    if changed {
+        *value = v;
+    }
+    changed
+}
 
 /// A resident's voice as the first row of their menu: the speaker in the
 /// icon column, the volume slider, its percentage and the voice mute button

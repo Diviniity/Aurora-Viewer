@@ -5912,7 +5912,8 @@ impl Scene {
 
     /// What to draw of a square of land to survey it from above: its terrain
     /// and the solid faces of what stands on it. Not what moves, the avatars
-    /// nor what they wear.
+    /// nor what they wear. None while the shape of one of its objects is
+    /// still to come.
     pub fn survey(
         &self,
         world: &World,
@@ -5981,8 +5982,17 @@ impl Scene {
             if part || unseen || g.center.z - g.radius > highest || !over(g.center, g.radius) {
                 continue;
             }
-            let solid = |p: Pass| matches!(p, Pass::Opaque | Pass::OpaqueTwoSided | Pass::Mask | Pass::MaskTwoSided);
-            survey.objects.extend(g.faces.iter().filter(|f| solid(f.pass)).map(|f| f.cmd));
+            // an object of the square whose shape is not made yet: the
+            // square is tried again later, not kept without it (avatars and
+            // what they wear, left out above, hold nothing back)
+            if g.geom.is_none() && g.stand_in.is_none() && g.wanted_geom.is_some_and(|k| !self.geom_failed(&k)) {
+                return None;
+            }
+            // (blended faces too, their see-through parts left out by the
+            // survey's shader: roads and decals are often blended)
+            survey
+                .objects
+                .extend(g.faces.iter().filter(|f| f.pass != Pass::Hidden).map(|f| f.cmd));
         }
         Some(survey)
     }

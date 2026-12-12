@@ -1,0 +1,366 @@
+//! The maps' own pictures of the regions (Aurora's own, `MapSettings::
+//! mini_surveyed`, off by default): what this viewer saw of a region from
+//! above (`far_terrain::survey`), its objects with their textures, mesh
+//! included, drawn over the map server's tile, which leaves most of them out.
+//! Only the parts of 16 m surveyed show; the rest is clear, the server's
+//! tile under it.
+//!
+//! The pictures are kept on this PC by the far terrain's store and never
+//! leave it. Here they are only made into textures: decoded in the
+//! background, dropped once no map has drawn them for a while.
+
+use crate::far_terrain::survey::{COLORS, RegionSurvey, TOPS};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// `AURORA_MAP_SURVEYS` for this launch: 0 not set, 1 off, 2 on. While it
+/// is set, the mini-map's switch changes it, not the saved setting, so a
+/// test never leaves the option changed for the next viewers.
+static FORCED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// What `AURORA_MAP_SURVEYS` (1 or 0) says for this launch, as the switch
+/// left it; None when it is not set.
+pub fn forced() -> Option<bool> {
+    use std::sync::atomic::Ordering;
+    let mut v = FORCED.load(Ordering::Relaxed);
+    if v == u8::MAX {
+        v = match std::env::var("AURORA_MAP_SURVEYS").ok().as_deref().map(str::trim) {
+            Some("1") => 2,
+            Some("0") => 1,
+            None => 0,
+            Some(other) => {
+                log::warn!("AURORA_MAP_SURVEYS={other}: 1 or 0, the mini-map's menu decides");
+                0
+            }
+        };
+        // a switch flipped meanwhile wins
+        v = FORCED
+            .compare_exchange(u8::MAX, v, Ordering::Relaxed, Ordering::Relaxed)
+            .unwrap_or_else(|now| now);
+    }
+    (v != 0).then_some(v == 2)
+}
+
+/// The mini-map's switch while `AURORA_MAP_SURVEYS` is set.
+pub fn set_forced(on: bool) {
+    FORCED.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The setting for this launch: `AURORA_MAP_SURVEYS` over the saved option.
+pub fn wanted(settings: &crate::settings::Settings) -> bool {
+    forced().unwrap_or(settings.maps.mini_surveyed)
+}
+
+/// A texture no map drew for this long is dropped.
+const UNUSED_DROP: Duration = Duration::from_secs(30);
+
+type Cell = (u32, u32);
+type Decoded = (Cell, Arc<RegionSurvey>, Option<egui::ColorImage>);
+
+struct Shown {
+    /// The survey the texture was made from: another one makes it again.
+    from: Arc<RegionSurvey>,
+    tex: Option<egui::TextureHandle>,
+    used: Instant,
+}
+
+pub struct MapSurveys {
+    on: bool,
+    shown: HashMap<Cell, Shown>,
+    /// Cells a map wanted this frame and had no picture of.
+    wanted: HashSet<Cell>,
+    decoding: HashSet<Cell>,
+    tx: crossbeam_channel::Sender<Decoded>,
+    rx: crossbeam_channel::Receiver<Decoded>,
+}
+
+impl Default for MapSurveys {
+    fn default() -> Self {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        MapSurveys {
+            on: false,
+            shown: HashMap::new(),
+            wanted: HashSet::new(),
+            decoding: HashSet::new(),
+            tx,
+            rx,
+        }
+    }
+}
+
+impl MapSurveys {
+    /// Whether the maps draw them. Off, everything is let go.
+    pub fn set_on(&mut self, on: bool) {
+        if self.on && !on {
+            self.shown.clear();
+            self.wanted.clear();
+            self.decoding.clear();
+        }
+        self.on = on;
+    }
+
+    pub fn on(&self) -> bool {
+        self.on
+    }
+
+    /// The picture of a 256 m cell of the grid to draw over its tile, None
+    /// while there is none (asked for: `take_wanted`).
+    pub fn get(&mut self, cell: Cell) -> Option<egui::TextureId> {
+        if !self.on {
+            return None;
+        }
+        match self.shown.get_mut(&cell) {
+            Some(shown) => {
+                shown.used = Instant::now();
+                shown.tex.as_ref().map(egui::TextureHandle::id)
+            }
+            None => {
+                self.wanted.insert(cell);
+                None
+            }
+        }
+    }
+
+    /// How much of a cell its picture covers, in percent, for the maps'
+    /// tooltips; None while the pictures are off or it has none.
+    pub fn pictured(&self, cell: Cell) -> Option<u32> {
+        let shown = self.shown.get(&cell).filter(|s| self.on && s.tex.is_some())?;
+        Some(percent_of(&shown.from.parts))
+    }
+
+    /// The cells the maps asked for and have no picture of; the caller
+    /// answers with `put` once their surveys are read.
+    pub fn take_wanted(&mut self) -> Vec<Cell> {
+        self.wanted.drain().collect()
+    }
+
+    /// The cells shown, to see whether their surveys changed.
+    pub fn shown_cells(&self) -> Vec<Cell> {
+        self.shown.keys().copied().collect()
+    }
+
+    /// A cell's survey as it is now: its picture is made again in the
+    /// background if it is another one.
+    pub fn put(&mut self, cell: Cell, survey: Arc<RegionSurvey>) {
+        if !self.on || self.decoding.contains(&cell) {
+            return;
+        }
+        if self.shown.get(&cell).is_some_and(|s| Arc::ptr_eq(&s.from, &survey)) {
+            return;
+        }
+        self.decoding.insert(cell);
+        let tx = self.tx.clone();
+        rayon::spawn(move || {
+            let image = picture(&survey);
+            let _ = tx.send((cell, survey, image));
+        });
+    }
+
+    /// A region forgotten (Saved regions › Forget): its picture goes at
+    /// once, and one being made is let go.
+    pub fn forget(&mut self, cell: Cell) {
+        self.shown.remove(&cell);
+        self.decoding.remove(&cell);
+    }
+
+    /// The pictures made, and those no map drew lately dropped. Once a frame.
+    pub fn update(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        while let Ok((cell, from, image)) = self.rx.try_recv() {
+            if !self.decoding.remove(&cell) || !self.on {
+                continue;
+            }
+            match &image {
+                Some(_) => log::info!(
+                    "map pictures: {cell:?} shown, {} squares of 16 whole, {} parts of 256",
+                    from.squares.count_ones(),
+                    from.parts.iter().map(|p| p.count_ones()).sum::<u32>()
+                ),
+                None => log::warn!("map pictures: the survey of {cell:?} could not be read"),
+            }
+            let tex = image.map(|image| {
+                let name = format!("map-survey-{}-{}", cell.0, cell.1);
+                match self.shown.remove(&cell).and_then(|s| s.tex) {
+                    Some(mut tex) => {
+                        tex.set(image, egui::TextureOptions::LINEAR);
+                        tex
+                    }
+                    None => ctx.load_texture(name, image, egui::TextureOptions::LINEAR),
+                }
+            });
+            self.shown.insert(cell, Shown { from, tex, used: now });
+        }
+        self.shown.retain(|_, s| now.duration_since(s.used) < UNUSED_DROP);
+    }
+}
+
+/// The parts of a region's squares as a percentage of the region, rounded
+/// down so that 100 means all of it.
+fn percent_of(parts: &[u16; 16]) -> u32 {
+    parts.iter().map(|p| p.count_ones()).sum::<u32>() * 100 / 256
+}
+
+/// A survey as a picture, north up: its colours where a square was
+/// surveyed, clear elsewhere, shaded by the heights of what stands there so
+/// that buildings stand out from the ground: lit from the north-west as maps
+/// usually are (`relief`), each casting its shadow to the south-east
+/// (`shadows`), and the higher a little brighter (`HIGHER`).
+pub fn picture(survey: &RegionSurvey) -> Option<egui::ColorImage> {
+    let rgb = survey.colors()?;
+    let per_top = COLORS / TOPS;
+    // (a place not surveyed, or out of the region, takes the height beside
+    // it: no false edge or shadow where the picture stops)
+    let height = |x: isize, y: isize, at: f32| {
+        let inside = (0..TOPS as isize).contains(&x) && (0..TOPS as isize).contains(&y);
+        if inside && survey.has(x as usize * per_top, y as usize * per_top) {
+            survey.top(x as usize, y as usize)
+        } else {
+            at
+        }
+    };
+    let shade = shadows(height);
+    // (the shadow between texel centres, so its edge is not a staircase)
+    let shadow_at = |x: usize, y: usize| {
+        let fx = (x as f32 + 0.5) / per_top as f32 - 0.5;
+        let fy = (y as f32 + 0.5) / per_top as f32 - 0.5;
+        let (x0, y0) = (fx.floor(), fy.floor());
+        let (ax, ay) = (fx - x0, fy - y0);
+        let at = |dx: f32, dy: f32| {
+            let (cx, cy) = ((x0 + dx).clamp(0.0, TOPS as f32 - 1.0), (y0 + dy).clamp(0.0, TOPS as f32 - 1.0));
+            shade[cy as usize * TOPS + cx as usize]
+        };
+        let top = at(0.0, 1.0) * (1.0 - ax) + at(1.0, 1.0) * ax;
+        let bottom = at(0.0, 0.0) * (1.0 - ax) + at(1.0, 0.0) * ax;
+        bottom * (1.0 - ay) + top * ay
+    };
+    let mut pixels = Vec::with_capacity(COLORS * COLORS);
+    for (i, px) in rgb.as_chunks::<3>().0.iter().enumerate() {
+        // (row 0 is the north edge; `has` counts from the south)
+        let (x, y) = (i % COLORS, COLORS - 1 - i / COLORS);
+        if !survey.has(x, y) {
+            pixels.push(egui::Color32::TRANSPARENT);
+            continue;
+        }
+        let (tx, ty) = ((x / per_top) as isize, (y / per_top) as isize);
+        let at = height(tx, ty, 0.0);
+        let side = |dx: isize, dy: isize| height(tx + dx, ty + dy, at);
+        let step = 2.0 * per_top as f32;
+        let lit = relief((side(1, 0) - side(-1, 0)) / step, (side(0, 1) - side(0, -1)) / step);
+        let higher = 1.0 + HIGHER * (at / HIGHEST).min(1.0);
+        let k = lit * higher * (1.0 - SHADOW * shadow_at(x, y));
+        let tone = |c: u8| (f32::from(c) * k).round().clamp(0.0, 255.0) as u8;
+        pixels.push(egui::Color32::from_rgb(tone(px[0]), tone(px[1]), tone(px[2])));
+    }
+    Some(egui::ColorImage::new([COLORS, COLORS], pixels))
+}
+
+/// How much darker a place in a shadow is.
+const SHADOW: f32 = 0.42;
+/// How much brighter the top of something `HIGHEST` m high or more is than
+/// the ground.
+const HIGHER: f32 = 0.12;
+const HIGHEST: f32 = 24.0;
+/// How high the light stands: the tangent of its angle over the horizon
+/// (about 40°, a shadow a little longer than what casts it).
+const SUN: f32 = 0.84;
+
+/// Which places of a region (`TOPS` texels, south up, row by row) lie in
+/// the shadow of what stands north-west of them, from 0 (lit) to 1:
+/// `height(x, y, at)` how high what stands at a texel is (m), `at` where it
+/// is unknown.
+fn shadows(height: impl Fn(isize, isize, f32) -> f32) -> Vec<f32> {
+    // (a texel is `COLORS / TOPS` m; a diagonal step toward the light)
+    let step = (COLORS / TOPS) as f32 * std::f32::consts::SQRT_2;
+    let mut out = vec![0.0; TOPS * TOPS];
+    let mut highest = 0.0f32;
+    for y in 0..TOPS as isize {
+        for x in 0..TOPS as isize {
+            highest = highest.max(height(x, y, 0.0));
+        }
+    }
+    for y in 0..TOPS as isize {
+        for x in 0..TOPS as isize {
+            let here = height(x, y, 0.0);
+            let mut k = 1;
+            loop {
+                let ray = here + k as f32 * step * SUN;
+                if ray >= highest {
+                    break;
+                }
+                // (north-west: west is -x, north +y)
+                let (nx, ny) = (x - k, y + k);
+                if nx < 0 || ny >= TOPS as isize {
+                    break;
+                }
+                if height(nx, ny, here) > ray {
+                    out[y as usize * TOPS + x as usize] = 1.0;
+                    break;
+                }
+                k += 1;
+            }
+        }
+    }
+    out
+}
+
+/// How much brighter (over 1) or darker a place is for the slope of what
+/// stands there, lit from the north-west as maps usually are: `gx` and `gy`
+/// how much higher it gets eastward and northward per metre. 1 on the flat.
+fn relief(gx: f32, gy: f32) -> f32 {
+    // (the light: west, north and up)
+    const A: f32 = 0.5;
+    const C: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    let lit = (A * gx - A * gy + C) / (gx * gx + gy * gy + 1.0).sqrt();
+    (lit / C).clamp(0.55, 1.35)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_faces_the_light_is_brighter_and_the_flat_is_unchanged() {
+        use super::relief;
+        assert_eq!(relief(0.0, 0.0), 1.0, "flat");
+        // a wall falling to the west faces the light; one falling east not
+        assert!(relief(1.0, 0.0) > 1.0);
+        assert!(relief(-1.0, 0.0) < 1.0);
+        // the same northward
+        assert!(relief(0.0, -1.0) > 1.0);
+        assert!(relief(0.0, 1.0) < 1.0);
+        // never to black or white
+        assert!((0.55..=1.35).contains(&relief(50.0, -50.0)) && (0.55..=1.35).contains(&relief(-50.0, 50.0)));
+    }
+
+    #[test]
+    fn a_building_casts_its_shadow_to_the_south_east() {
+        use super::{TOPS, shadows};
+        // a block 10 m high, texels 60..64 both ways
+        let block = |x: isize, y: isize| {
+            if (60..64).contains(&x) && (60..64).contains(&y) {
+                10.0
+            } else {
+                0.0
+            }
+        };
+        let shade = shadows(|x, y, _| block(x, y));
+        let at = |x: usize, y: usize| shade[y * TOPS + x];
+        assert_eq!(at(65, 58), 1.0, "just south-east of it");
+        assert_eq!(at(58, 65), 0.0, "north-west of it: lit");
+        assert_eq!(at(61, 61), 0.0, "its own top");
+        assert_eq!(at(80, 40), 0.0, "far away");
+        // the flat casts nothing
+        assert!(shadows(|_, _, _| 0.0).iter().all(|s| *s == 0.0));
+    }
+
+    #[test]
+    fn the_part_pictured_is_a_percentage_of_the_region() {
+        assert_eq!(super::percent_of(&[0; 16]), 0);
+        assert_eq!(super::percent_of(&[u16::MAX; 16]), 100);
+        let mut most = [u16::MAX; 16];
+        most[0] = !1;
+        assert_eq!(super::percent_of(&most), 99, "one part missing is not all of it");
+        let mut half = [0; 16];
+        half[..8].fill(u16::MAX);
+        assert_eq!(super::percent_of(&half), 50);
+    }
+}

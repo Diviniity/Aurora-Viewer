@@ -3,8 +3,8 @@
 //! kept of it and how much room it takes, and Forget, which deletes it.
 //!
 //! The files are named by a hash of grid and region (heights.rs `path`), so
-//! the list is made by reading each heights file's header, in the
-//! background. Everything goes through `crate::cache`.
+//! the list is made by reading each heights file's header (a survey file's
+//! for the maps' pictures kept without far land), in the background. Everything goes through `crate::cache`.
 
 use super::heights::{self, Cell};
 use std::path::{Path, PathBuf};
@@ -48,6 +48,26 @@ pub fn read(dir: &Path, grid: &str) -> Vec<Saved> {
             })
         })
         .collect();
+    // the maps' own pictures, kept without far land: a survey file alone
+    let listed: std::collections::HashSet<Cell> = out.iter().map(|r| r.cell).collect();
+    out.extend(
+        crate::cache::files(dir, "terrain", EXTENSIONS[2])
+            .into_iter()
+            .filter_map(|(file, len)| {
+                let data = crate::cache::read(&file).ok()?;
+                let (mark, cell, seen) = super::survey::survey_header(&data)?;
+                if mark != key || listed.contains(&cell) || heights::path(dir, grid, cell, EXTENSIONS[2]) != file {
+                    return None;
+                }
+                let objects = crate::cache::size(heights::path(dir, grid, cell, EXTENSIONS[1]));
+                Some(Saved {
+                    cell,
+                    seen,
+                    bytes: len + objects.unwrap_or(0),
+                    objects: objects.is_some(),
+                })
+            }),
+    );
     out.sort_by(|a, b| b.seen.cmp(&a.seen).then(a.cell.cmp(&b.cell)));
     out
 }
@@ -152,6 +172,22 @@ mod tests {
         assert!(listed[1].bytes > listed[0].bytes);
         assert!(forget(&dir, "agni", (1000, 1001)));
         assert!(crate::cache::size(heights::path(&dir, "agni", (1000, 1001), "obj")).is_none());
+        assert_eq!(read(&dir, "agni").len(), 1);
+        // the maps' pictures alone, kept without far land
+        let mut survey = b"AFSV".to_vec();
+        survey.extend_from_slice(&2u16.to_le_bytes());
+        survey.extend_from_slice(&0u16.to_le_bytes());
+        survey.extend_from_slice(&heights::grid_key("agni").to_le_bytes());
+        survey.extend_from_slice(&heights::handle((1004, 1001)).to_le_bytes());
+        survey.extend_from_slice(&40u64.to_le_bytes());
+        crate::cache::write(heights::path(&dir, "agni", (1004, 1001), "survey"), &survey).expect("written");
+        let listed = read(&dir, "agni");
+        assert_eq!(
+            listed.iter().map(|r| (r.cell, r.seen)).collect::<Vec<_>>()[0],
+            ((1004, 1001), 40),
+            "{listed:?}"
+        );
+        assert!(forget(&dir, "agni", (1004, 1001)));
         assert_eq!(read(&dir, "agni").len(), 1);
         assert_eq!(read(&dir, "aditi").len(), 1, "another grid's stays");
         assert!(forget(&dir, "agni", (5, 5)), "nothing there is no error");

@@ -4,6 +4,7 @@
 use super::*;
 use crate::far_terrain::objects::{Limits, Step};
 use crate::far_terrain::{self, Input};
+use std::collections::HashMap;
 
 impl App {
     /// The grid's name for what is kept of its regions, None in the demo.
@@ -43,6 +44,7 @@ impl App {
             if let Some(far) = &mut self.far_terrain {
                 far.forget(cell);
             }
+            self.map_tiles.surveys.forget(cell);
             log::info!("far terrain: saved region {cell:?} forgotten");
         }
     }
@@ -60,31 +62,47 @@ impl App {
         3.0 * aurora_render::gpu_cull::edge_margin(self.scene.draw_distance)
     }
 
-    /// This frame's far terrain, None while it is off or hidden. `studio`:
-    /// the avatar studio's stage, which has no world around.
-    pub(super) fn far_terrain_frame(&mut self, renderer: &Renderer, studio: bool) -> Option<aurora_render::far_terrain::FarFrame> {
-        let distance = far_terrain::wanted(&self.settings).filter(|_| self.in_world());
-        let Some(distance) = distance else {
+    /// This frame's far terrain, None while it is off or hidden, the square
+    /// of the land around to survey with it, and whether squares are
+    /// surveyed at all. `studio`: the avatar studio's stage, which has no
+    /// world around. It also runs for the maps' own pictures alone
+    /// (`MapSettings::mini_surveyed`), drawing no far land then.
+    pub(super) fn far_terrain_frame(&mut self, renderer: &Renderer, studio: bool) -> FarOut {
+        let in_world = self.in_world();
+        let distance = far_terrain::wanted(&self.settings).filter(|_| in_world);
+        let maps = in_world && crate::ui::map_surveys::wanted(&self.settings);
+        // the map's pictures show the places around: under RLVa's rules for
+        // the world map and the minimap (Aurora's own: nothing to compare
+        // with in Firestorm, the strictest of the two)
+        let shown = crate::ui::minimap::header_image_shown(&self.world);
+        self.map_tiles.surveys.set_on(maps && shown);
+        if distance.is_none() && !maps {
             self.scene.set_void_water(None);
             if self.far_terrain.take().is_some() {
                 log::info!("far terrain off");
             }
-            return None;
-        };
-        // the map's pictures show the places around: under RLVa's rules for
-        // the world map and the minimap (Aurora's own: nothing to compare
-        // with in Firestorm, the strictest of the two)
-        let hidden = studio || self.settings.debug.hidden_types.terrain || !crate::ui::minimap::header_image_shown(&self.world);
+            return FarOut::default();
+        }
+        let hidden = studio || self.settings.debug.hidden_types.terrain || !shown;
         if hidden {
             self.scene.set_void_water(None);
-            return None;
+            return FarOut::default();
+        }
+        let land = distance.is_some();
+        if self.far_terrain.as_ref().is_some_and(|far| far.draws_land != land) {
+            // (the far land's patches go, or come)
+            self.far_terrain = None;
         }
         // (as the map's own tiles: `map_tiles.configure`)
         let grid = self.far_grid();
         let objects_lead = self.far_objects_lead(renderer.gpu_culling());
         let far = self.far_terrain.get_or_insert_with(|| {
-            log::info!("far terrain on: {distance:.0} m");
+            match distance {
+                Some(distance) => log::info!("far terrain on: {distance:.0} m"),
+                None => log::info!("far terrain on for the maps' pictures alone"),
+            }
             let mut far = far_terrain::FarTerrain::new((!self.demo).then(crate::settings::asset_cache_dir));
+            far.draws_land = land;
             if let Some(scenario) = crate::demo::far_terrain::scenario() {
                 far.set_tiles(Box::new(crate::demo::far_terrain::Painter::new(scenario.slow)));
                 for (cell, heights) in crate::demo::far_terrain::seen() {
@@ -103,7 +121,8 @@ impl App {
             }
             Box::new(far)
         });
-        if !self.demo
+        if land
+            && !self.demo
             && let Some(login) = &self.world.login
         {
             let url = crate::grids::map_server(self.world.opensim_extras(), login.raw["map-server-url"].as_str());
@@ -131,11 +150,11 @@ impl App {
             named_before: self.world.grid_named,
         });
         let keep = far_terrain::grid_sure(said);
-        let mut frame = far.update(
+        let frame = far.update(
             &mut self.world,
             &Input {
                 eye: self.camera.position,
-                distance,
+                distance: distance.unwrap_or_default(),
                 draw_distance: self.scene.draw_distance,
                 radius: self.settings.planet_radius(),
                 grid: grid.as_deref(),
@@ -146,19 +165,26 @@ impl App {
                 dt: self.prev_dt,
                 objects_lead,
                 objects: far_terrain::objects_wanted(&self.settings) || crate::demo::far_terrain::scenario().is_some_and(|s| s.objects),
+                land,
             },
         );
         // the void water at the area's sea level, as the far land
-        self.scene.set_void_water(Some(far.sea()));
+        self.scene.set_void_water(land.then(|| far.sea()));
         // (no look while something is not drawn or not loaded: the objects
         // it leaves out would be taken for removed and dropped)
-        if whole && let Some(cell) = far.take_look() {
+        if land
+            && whole
+            && let Some(cell) = far.take_look()
+        {
             match self.scene.far_look(&self.world, cell, self.camera.position) {
                 Some(look) => far.look_next(look),
                 None => far.look_lost(cell),
             }
         }
-        if whole && let Some(mut look) = far.look_on() {
+        if land
+            && whole
+            && let Some(mut look) = far.look_on()
+        {
             match self.scene.far_objects(&self.world, renderer, &mut look, far.look_time()) {
                 Step::More => far.look_next(look),
                 Step::Lost => far.look_lost(look.cell),
@@ -168,11 +194,108 @@ impl App {
                 }
             }
         }
-        if let Some(frame) = &mut frame
-            && let Some((tag, place, reply)) = far.take_survey()
-        {
-            frame.survey = self.scene.survey(&self.world, place, tag, reply).map(std::sync::Arc::new);
+        // a square whose objects changed since it was pictured (only those
+        // wholly within the draw distance: all of their objects are there,
+        // wherever the user stands)
+        if whole && far.prints_due(std::time::Instant::now()) {
+            let reach = self.scene.draw_distance * 0.9;
+            far.square_prints(square_prints(&self.world, self.camera.position, reach), std::time::Instant::now());
         }
-        frame
+        // (a square whose objects are still loading is tried again later)
+        let survey = far.take_survey().and_then(|(tag, place, reply)| {
+            let survey = self.scene.survey(&self.world, place, tag, reply);
+            if survey.is_none() {
+                far.survey_not_ready(tag);
+            }
+            survey.map(std::sync::Arc::new)
+        });
+        feed_map_surveys(far, &mut self.map_tiles.surveys);
+        FarOut {
+            frame,
+            survey,
+            surveying: true,
+        }
+    }
+}
+
+/// The prints of the squares wholly within `reach` of `eye` (the main
+/// region's metres; a square partly beyond it would have some of its
+/// objects loaded or not as the user moves, and a print that changes with
+/// them): their objects, but those that move by
+/// themselves (physical, temporary) and the attachments
+/// (`survey::object_print`).
+fn square_prints(world: &World, eye: Vec3, reach: f32) -> HashMap<far_terrain::survey::Place, u64> {
+    use crate::build::edits::{FLAGS_TEMPORARY_ON_REZ, FLAGS_USE_PHYSICS};
+    use far_terrain::survey::{SQUARE, object_print};
+    let mut prints = HashMap::new();
+    let Some((ox, oy)) = world.main_origin() else {
+        return prints;
+    };
+    let eye_g = (ox as f64 + eye.x as f64, oy as f64 + eye.y as f64);
+    let near = |g: (f64, f64)| -> Option<far_terrain::survey::Place> {
+        let (cx, cy) = ((g.0 / 256.0).floor(), (g.1 / 256.0).floor());
+        let (sx, sy) = (
+            (((g.0 - cx * 256.0) / SQUARE as f64) as u32).min(3),
+            (((g.1 - cy * 256.0) / SQUARE as f64) as u32).min(3),
+        );
+        let (x0, y0) = (cx * 256.0 + sx as f64 * SQUARE as f64, cy * 256.0 + sy as f64 * SQUARE as f64);
+        let far = |lo: f64, eye: f64| (lo - eye).abs().max((lo + SQUARE as f64 - eye).abs());
+        let d = far(x0, eye_g.0).hypot(far(y0, eye_g.1));
+        (d <= reach as f64 && cx >= 0.0 && cy >= 0.0).then_some(((cx as u32, cy as u32), (sx, sy)))
+    };
+    for (_, o) in world.objects.iter() {
+        if o.pcode != aurora_prim::params::LL_PCODE_VOLUME || o.update_flags & (FLAGS_USE_PHYSICS | FLAGS_TEMPORARY_ON_REZ) != 0 {
+            continue;
+        }
+        let (mut local, mut z) = (o.position, o.position.z);
+        if o.parent_id != 0 {
+            let Some(par) = world.objects.parent_of(o).and_then(|i| world.objects.get(i)) else {
+                continue;
+            };
+            if par.is_avatar() || par.parent_id != 0 || par.update_flags & FLAGS_USE_PHYSICS != 0 {
+                continue;
+            }
+            local = par.position + par.rotation * o.position;
+            z = local.z;
+        }
+        let Some(off) = world.region_offset(o.key.region) else {
+            continue;
+        };
+        let g = (ox as f64 + (off.x + local.x) as f64, oy as f64 + (off.y + local.y) as f64);
+        if let Some(place) = near(g) {
+            let print: &mut u64 = prints.entry(place).or_default();
+            *print = print.wrapping_add(object_print(g, z, o.scale.to_array()));
+        }
+    }
+    // (a square with nothing on it has a print too: what is removed counts)
+    for dx in -4..=4 {
+        for dy in -4..=4 {
+            let g = (eye_g.0 + dx as f64 * SQUARE as f64, eye_g.1 + dy as f64 * SQUARE as f64);
+            if let Some(place) = near(g) {
+                prints.entry(place).or_default();
+            }
+        }
+    }
+    prints
+}
+
+/// What the far terrain gives a frame (`App::far_terrain_frame`).
+#[derive(Default)]
+pub(super) struct FarOut {
+    pub frame: Option<aurora_render::far_terrain::FarFrame>,
+    pub survey: Option<std::sync::Arc<aurora_render::far_survey::Survey>>,
+    pub surveying: bool,
+}
+
+/// The maps' own pictures: the surveys of the cells they asked for, and the
+/// newer ones of those they show.
+fn feed_map_surveys(far: &mut far_terrain::FarTerrain, maps: &mut crate::ui::map_surveys::MapSurveys) {
+    if !maps.on() {
+        return;
+    }
+    for cell in maps.take_wanted().into_iter().chain(maps.shown_cells()) {
+        if let Some(survey) = far.survey_of(cell) {
+            maps.put(cell, survey);
+        }
     }
 }

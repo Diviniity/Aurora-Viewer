@@ -1489,11 +1489,27 @@ impl MiniMap {
             for (t, gx, gy) in ready {
                 textured_quad(&painter, t.id(), corners(gx as f64 * 256.0, gy as f64 * 256.0, 256.0, 256.0), tint);
             }
+            // the viewer's own pictures over them, where it surveyed
+            for ty in 0..h / 256 {
+                for tx in 0..w / 256 {
+                    let (gx, gy) = (ox / 256 + tx, oy / 256 + ty);
+                    if let Some(t) = tiles.surveys.get((gx, gy)) {
+                        textured_quad(&painter, t, corners(gx as f64 * 256.0, gy as f64 * 256.0, 256.0, 256.0), tint);
+                    }
+                }
+            }
         }
 
         // --- the prims, as the ground they cover ---
         if opts.mini_objects {
-            self.prims.draw(ui, rect, &view, world, opts, now);
+            // as see-through as asked for the map shown: the viewer's own
+            // pictures show the objects themselves (ui/map_surveys.rs)
+            let see_through = if tiles.surveys.on() {
+                opts.mini_marks_see_through_pictures
+            } else {
+                opts.mini_marks_see_through
+            };
+            self.prims.draw(ui, rect, &view, world, opts, see_through, now);
         } else {
             self.prims = prims::Prims::default();
         }
@@ -1893,6 +1909,35 @@ impl MiniMap {
                 }
             });
             menu::submenu(ui, p, "eye-filled", aurora_i18n::tr!("common-show"), true, |ui| {
+                // AURORA_MAP_SURVEYS set: the switch changes this launch only
+                let forced = super::map_surveys::forced();
+                let mut on = forced.unwrap_or(opts.mini_surveyed);
+                if menu::toggle_tip(
+                    ui,
+                    p,
+                    "satellite-filled",
+                    aurora_i18n::tr!("ui-minimap-own-pictures"),
+                    &mut on,
+                    aurora_i18n::tr!("ui-minimap-own-pictures-tip"),
+                ) {
+                    match forced {
+                        Some(_) => super::map_surveys::set_forced(on),
+                        None => opts.mini_surveyed = on,
+                    }
+                }
+                // how see-through the object marks are, over the map shown
+                let see_through = if on {
+                    &mut opts.mini_marks_see_through_pictures
+                } else {
+                    &mut opts.mini_marks_see_through
+                };
+                menu::percent_slider(
+                    ui,
+                    p,
+                    "contrast-filled",
+                    aurora_i18n::tr!("ui-minimap-marks-see-through"),
+                    see_through,
+                );
                 menu::toggle(ui, p, "box", aurora_i18n::tr!("common-objects"), &mut opts.mini_objects);
                 menu::toggle(
                     ui,
