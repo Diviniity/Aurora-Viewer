@@ -179,13 +179,16 @@ impl std::fmt::Display for LinkPart<'_> {
 
 /// Whether a link to `id` leads to the row labelled `label` (`sole`: the
 /// row links to that one destination only). A destination several rows
-/// share leads to the one [`super::LinkDest`] chose.
-fn owns(id: &str, label: &str, sole: bool) -> bool {
-    with_setting_labels(|labels| {
-        labels
-            .get(id)
-            .and_then(Option::as_ref)
-            .is_some_and(|dest| !dest.shared || (dest.label == label && dest.sole == sole))
+/// share leads to the one [`super::LinkDest`] chose. `explicit`: the row's
+/// own id (`link_as`), which the catalogue may not list when the row is
+/// made from the resident's own data (a window kind of the title bars):
+/// still this row's, unless the catalogue found it ambiguous.
+fn owns(id: &str, label: &str, sole: bool, explicit: bool) -> bool {
+    with_setting_labels(|labels| match labels.get(id) {
+        None => explicit,
+        Some(dest) => dest
+            .as_ref()
+            .is_some_and(|dest| !dest.shared || (dest.label == label && dest.sole == sole)),
     })
 }
 
@@ -607,14 +610,14 @@ impl<'a> Cx<'a> {
     fn row_link(&mut self, t: &dyn Track, label: &str, wanted: Option<&str>) -> bool {
         if !self.current_link.is_empty() {
             self.link_buf.clone_from(&self.current_link);
-            return wanted.is_none_or(|w| w == self.link_buf) && owns(&self.link_buf, label, true);
+            return wanted.is_none_or(|w| w == self.link_buf) && owns(&self.link_buf, label, true, true);
         }
         self.row_paths.clear();
         t.paths(&mut self.row_paths);
         let sole = self.row_paths.len() == 1;
         for path in &self.row_paths {
             link_id(path, &mut self.link_buf);
-            if wanted.is_none_or(|w| w == self.link_buf) && owns(&self.link_buf, label, sole) {
+            if wanted.is_none_or(|w| w == self.link_buf) && owns(&self.link_buf, label, sole, false) {
                 return true;
             }
         }

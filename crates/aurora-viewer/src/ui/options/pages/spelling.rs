@@ -109,7 +109,7 @@ pub fn page(cx: &mut Cx) {
                 false
             },
         );
-        cx.wide().below().row_with(
+        cx.link_as("spelling.auto_replace_keywords").wide().below().row_with(
             tr!("ui-options-auto-replace-keywords"),
             tr!("ui-options-auto-replace-keywords-hint"),
             &Nothing,

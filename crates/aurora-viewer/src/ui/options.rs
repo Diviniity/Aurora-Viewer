@@ -779,6 +779,12 @@ impl OptionsUi {
     /// Follow a shareable link without changing any of the resident's settings.
     /// The count pass locates the row, tab and folded parent by a stable path.
     pub fn open_setting(&mut self, path: String) {
+        // a game-control mode's rows are drawn only while that mode is the
+        // one edited: show the mode the link names
+        if let Some(mode) = pages::game_controls::mode_of_link(&path) {
+            self.game_control_mode = Some(mode);
+            self.game_control_capture = None;
+        }
         self.pending_setting = Some(path);
         self.open_parent = None;
         self.count_stale = true;
@@ -1629,12 +1635,24 @@ fn collect_links() -> Vec<(String, String, bool)> {
     let d = Settings::default();
     let mut out: Vec<(String, String, bool)> = Vec::new();
     let mut seen = HashSet::new();
-    for account in [None, Some(privacy::Account::default())] {
+    // logged out, then once per game-control mode with every conditional
+    // row drawn (logged in with a maturity, a controller, SOCKS with a user
+    // name): a row a resident can reach has a link even when the default
+    // state hides it. Only the catalogue sees these states.
+    let passes = std::iter::once(None).chain(crate::game_control::Mode::ALL.map(Some));
+    for mode in passes {
         let mut s = Settings::default();
-        let mut st = OptionsUi {
-            account,
-            ..Default::default()
-        };
+        let mut st = OptionsUi::default();
+        if let Some(mode) = mode {
+            st.account = Some(privacy::Account::default());
+            st.maturity = Some(aurora_net::search::AgentAccess::default());
+            st.game_control_mode = Some(mode);
+            st.game_control.devices.push(crate::game_control::DeviceView {
+                id: "collect".to_owned(),
+                ..Default::default()
+            });
+            s.proxy.socks_auth = aurora_proxy::SocksAuth::UserPass;
+        }
         let mut r = OptionsResult::default();
         run_ui(&ctx, egui::RawInput::default(), |ui| {
             let mut cx = Cx::new(ui, p, &mut s, &d, &mut st, &mut r, Mode::Collect, "");

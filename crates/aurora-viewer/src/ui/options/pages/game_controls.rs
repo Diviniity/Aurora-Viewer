@@ -329,6 +329,17 @@ fn mode_path(mode: Mode) -> &'static str {
     }
 }
 
+/// The mode a Preferences link names: its settings and bindings
+/// (`game_control.flycam.…`) and its restore row
+/// (`game_controls.restore_actions.flycam`).
+pub(in crate::ui::options) fn mode_of_link(id: &str) -> Option<Mode> {
+    let rest = id
+        .strip_prefix("game_control.")
+        .or_else(|| id.strip_prefix("game_controls.restore_actions."))?;
+    let name = rest.split('.').next()?;
+    Mode::ALL.into_iter().find(|&m| mode_path(m).rsplit('.').next() == Some(name))
+}
+
 fn enabled_field(mode: Mode) -> F<bool> {
     match mode {
         Mode::Avatar => field!(game_control.avatar.enabled),
@@ -415,7 +426,9 @@ fn mode_rows(cx: &mut Cx, mode: Mode) {
                 "×",
             );
         }
-        cx.link_as("game_controls.restore_actions").row(
+        // one per mode: each restores its own mode's actions
+        let mode_name = mode_path(mode).rsplit('.').next().unwrap_or_default();
+        cx.link_as(format_args!("game_controls.restore_actions.{mode_name}")).row(
             tr!("game-control-restore-actions"),
             tr!("game-control-restore-actions-hint"),
             &Nothing,
