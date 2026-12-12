@@ -218,12 +218,12 @@ pub struct FarTerrain {
     surveys: Store<RegionSurvey>,
     rounds: Rounds,
     /// The squares' objects, as `square_prints` last gave them, and since
-    /// when; what they were when each was last kept, and when; those changed
-    /// since, to be surveyed again, and when the last one was.
+    /// when; those pictured this session; those compared this visit; those
+    /// changed, to be surveyed again.
     prints: HashMap<Place, (u64, Instant)>,
-    last_changed: Option<Instant>,
     next_prints: Option<Instant>,
-    surveyed: HashMap<Place, (u64, Instant)>,
+    pictured: HashSet<Place>,
+    checked: HashSet<Place>,
     changed: HashSet<Place>,
     /// The square to survey with the next frame, where its pictures come,
     /// and those that came.
@@ -347,9 +347,9 @@ impl FarTerrain {
             objects_made: crossbeam_channel::unbounded(),
             rounds: Rounds::default(),
             prints: HashMap::new(),
-            last_changed: None,
             next_prints: None,
-            surveyed: HashMap::new(),
+            pictured: HashSet::new(),
+            checked: HashSet::new(),
             changed: Default::default(),
             to_survey: None,
             pictures: std::sync::mpsc::channel(),
@@ -634,9 +634,7 @@ impl FarTerrain {
                 Some(survey) => {
                     self.rounds.kept(place);
                     self.changed.remove(&place);
-                    if let Some((print, _)) = self.prints.get(&place) {
-                        self.surveyed.insert(place, (*print, now));
-                    }
+                    self.pictured.insert(place);
                     crate::demo::far_terrain::dump(place.0, &survey);
                     self.surveys.put(place.0, survey);
                 }
@@ -730,8 +728,8 @@ impl FarTerrain {
         self.seen.clear();
         self.rounds = Rounds::default();
         self.prints.clear();
-        self.last_changed = None;
-        self.surveyed.clear();
+        self.pictured.clear();
+        self.checked.clear();
         self.changed.clear();
         self.to_survey = None;
         self.came.clear();
@@ -757,10 +755,12 @@ impl FarTerrain {
     }
 
     /// The objects of the squares around now, a print of each
-    /// (`app/far_terrain.rs`, every few seconds): a square kept whose
-    /// objects changed since, this session or since its print was saved
-    /// (`RegionSurvey::prints`), is surveyed again, within the limits of
-    /// `survey::CHANGED_AGAIN`.
+    /// (`app/far_terrain.rs`, every few seconds). Once a visit (from the
+    /// moment a square comes in range: a teleport, a login, the user coming
+    /// back), once its objects stayed as they are for
+    /// `survey::CHANGED_STILL`, a square kept is compared with the print
+    /// saved with it (`RegionSurvey::prints`), and surveyed again if they
+    /// differ. No other limit: a change is pictured on the next visit.
     pub fn square_prints(&mut self, prints: HashMap<Place, u64>, now: Instant) {
         let old = std::mem::take(&mut self.prints);
         self.prints = prints
@@ -770,62 +770,52 @@ impl FarTerrain {
                 (place, (print, since))
             })
             .collect();
-        let still = |since: Instant| now.duration_since(since) >= survey::CHANGED_STILL;
-        // a square not kept this session goes by the print saved with it
-        let cells: HashSet<Cell> = self.prints.keys().filter(|p| !self.surveyed.contains_key(p)).map(|p| p.0).collect();
-        let kept: HashMap<Cell, Arc<RegionSurvey>> = cells
-            .into_iter()
-            .filter_map(|cell| Some((cell, self.surveys.get(cell).flatten()?)))
+        // a square out of range ends its visit
+        let prints = &self.prints;
+        self.checked.retain(|place| prints.contains_key(place));
+        let ready: Vec<(Place, u64)> = self
+            .prints
+            .iter()
+            .filter(|(place, (_, since))| {
+                now.duration_since(*since) >= survey::CHANGED_STILL && !self.checked.contains(place) && !self.changed.contains(place)
+            })
+            .map(|(place, (print, _))| (*place, *print))
             .collect();
         let at = |place: &Place| (place.1.1 * survey::SQUARES + place.1.0) as usize;
-        let saved = |place: &Place| {
-            let survey = kept.get(&place.0)?;
-            Some((*survey.prints.get(at(place))?, *survey.parts.get(at(place))?, survey.seen))
-        };
-        // one pictured without a print (from afar, or before prints were
-        // kept) takes the one of its objects now, if its region was added to
-        // lately: what it shows is what stands there
-        let unix = unix_now();
-        let mut adopt: HashMap<Cell, Vec<(usize, u64)>> = HashMap::new();
-        for (place, (print, since)) in &self.prints {
-            if still(*since)
-                && !self.changed.contains(place)
-                && saved(place)
-                    .is_some_and(|(was, parts, seen)| was == 0 && parts != 0 && unix.saturating_sub(seen) < survey::CHANGED_AGAIN.as_secs())
-            {
-                adopt.entry(place.0).or_default().push((at(place), *print));
+        let mut adopt: HashMap<Cell, (Arc<RegionSurvey>, Vec<(usize, u64)>)> = HashMap::new();
+        for (place, print) in ready {
+            // (a region still being read is compared on a later round)
+            let Some(kept) = self.surveys.get(place.0) else { continue };
+            self.checked.insert(place);
+            let Some(kept) = kept else { continue };
+            let (Some(&was), Some(&parts)) = (kept.prints.get(at(&place)), kept.parts.get(at(&place))) else {
+                continue;
+            };
+            if parts == 0 || was == print {
+                continue;
             }
-        }
-        for (cell, prints) in adopt {
-            if let Some(old) = kept.get(&cell) {
-                let mut survey = RegionSurvey::clone(old);
-                for (at, print) in prints {
-                    survey.prints[at] = print;
-                }
-                self.surveys.put(cell, survey);
+            // one pictured without a print (from afar, out of range) this
+            // session shows what stands there: it takes the print now
+            if was == 0 && self.pictured.contains(&place) {
+                adopt
+                    .entry(place.0)
+                    .or_insert_with(|| (kept.clone(), Vec::new()))
+                    .1
+                    .push((at(&place), print));
+                continue;
             }
-        }
-        if self.last_changed.is_some_and(|t| now.duration_since(t) < survey::CHANGED_GAP) {
-            return;
-        }
-        // (one with no print and older: pictured again, to have one)
-        let due = self.prints.iter().find(|(place, (print, since))| {
-            still(*since)
-                && !self.changed.contains(place)
-                && match self.surveyed.get(place) {
-                    Some((was, when)) => was != print && now.duration_since(*when) >= survey::CHANGED_AGAIN,
-                    None => saved(place).is_some_and(|(was, parts, seen)| {
-                        parts != 0 && was != *print && (was != 0 || unix.saturating_sub(seen) >= survey::CHANGED_AGAIN.as_secs())
-                    }),
-                }
-        });
-        if let Some((place, (print, _))) = due {
-            let place = *place;
-            let was = self.surveyed.get(&place).map(|s| s.0).or_else(|| saved(&place).map(|s| s.0));
-            log::info!("map pictures: the objects of {place:?} changed (print {was:?} -> {print}), pictured again");
+            // (one with no print from an earlier session: pictured again,
+            // to have one)
+            log::info!("map pictures: the objects of {place:?} changed (print {was} -> {print}), pictured again");
             self.changed.insert(place);
             self.rounds.changed(place);
-            self.last_changed = Some(now);
+        }
+        for (cell, (old, prints)) in adopt {
+            let mut survey = RegionSurvey::clone(&old);
+            for (at, print) in prints {
+                survey.prints[at] = print;
+            }
+            self.surveys.put(cell, survey);
         }
     }
 
@@ -841,7 +831,8 @@ impl FarTerrain {
         // its pictures start over: nothing on the way adds to what went
         self.rounds.forget(cell);
         self.came.retain(|((c, _), ..)| *c != cell);
-        self.surveyed.retain(|(c, _), _| *c != cell);
+        self.pictured.retain(|(c, _)| *c != cell);
+        self.checked.retain(|(c, _)| *c != cell);
         self.changed.retain(|(c, _)| *c != cell);
         self.survey_epoch += 1;
     }
@@ -1395,72 +1386,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_square_changed_is_pictured_again_once_quiet_and_not_too_often() {
+    fn a_square_changed_is_pictured_again_once_a_visit_once_quiet() {
         let mut far = FarTerrain::new(None);
         let t0 = Instant::now();
         let at = |secs: u64| t0 + Duration::from_secs(secs);
-        let (a, b, c) = (((1000, 1000), (0, 0)), ((1000, 1000), (1, 0)), ((1000, 1000), (2, 0)));
-        // pictured with these objects at the start
-        for place in [a, b, c] {
-            far.surveyed.insert(place, (1, t0));
-        }
-        // unchanged: nothing
-        far.square_prints(HashMap::from([(a, 1), (b, 1)]), at(700));
-        assert!(far.changed.is_empty());
-        // changed, someone still building: not yet
-        far.square_prints(HashMap::from([(a, 2), (b, 3)]), at(700));
-        far.square_prints(HashMap::from([(a, 2), (b, 4)]), at(730));
-        assert!(far.changed.is_empty(), "not quiet for a minute yet");
-        // a quiet a minute on: one square, not both at once
-        far.square_prints(HashMap::from([(a, 2), (b, 4)]), at(791));
-        assert_eq!(far.changed.len(), 1);
-        far.square_prints(HashMap::from([(a, 2), (b, 4)]), at(800));
-        assert_eq!(far.changed.len(), 1, "one a minute around the user");
-        far.square_prints(HashMap::from([(a, 2), (b, 4)]), at(852));
-        assert_eq!(far.changed.len(), 2);
-        // pictured anew a moment ago: changed again, but not for ten minutes
-        far.changed.clear();
-        far.surveyed.insert(c, (1, at(900)));
-        far.square_prints(HashMap::from([(c, 5)]), at(1000));
-        far.square_prints(HashMap::from([(c, 5)]), at(1100));
-        assert!(far.changed.is_empty(), "too soon after its last picture");
-        far.square_prints(HashMap::from([(c, 5)]), at(1501));
-        assert!(far.changed.contains(&c));
-        // a square never pictured this session is no business of this
-        far.square_prints(HashMap::from([(((5, 5), (0, 0)), 9)]), at(9000));
-        far.square_prints(HashMap::from([(((5, 5), (0, 0)), 9)]), at(9100));
-        assert!(!far.changed.contains(&((5, 5), (0, 0))));
-        // one pictured on an earlier visit goes by its saved print, at once
         let square = Square {
             colors: vec![0; 64 * 64 * 3],
             tops: vec![0; 32 * 32],
             parts: survey::ALL,
             print: 7,
         };
-        let saved = RegionSurvey::with(None, (0, 0), 1, &square, true).expect("survey");
-        far.surveys.put((6, 6), saved);
-        let (same, moved) = (((6, 6), (0, 0)), ((6, 6), (1, 0)));
-        far.changed.clear();
-        far.square_prints(HashMap::from([(same, 7)]), at(20_000));
-        far.square_prints(HashMap::from([(same, 7)]), at(20_100));
+        // a region pictured on an earlier visit, its first square with print 7
+        far.surveys
+            .put((6, 6), RegionSurvey::with(None, (0, 0), 1, &square, true).expect("survey"));
+        let (same, other) = (((6, 6), (0, 0)), ((6, 6), (1, 0)));
+        // unchanged since its saved print: nothing
+        far.square_prints(HashMap::from([(same, 7)]), at(0));
+        far.square_prints(HashMap::from([(same, 7)]), at(60));
         assert!(far.changed.is_empty(), "unchanged since its saved print");
-        // (a square of it with no saved print: nothing to compare)
-        far.square_prints(HashMap::from([(same, 8), (moved, 3)]), at(20_200));
-        far.square_prints(HashMap::from([(same, 8), (moved, 3)]), at(20_300));
+        // changed while there: not this visit (it was compared already)
+        far.square_prints(HashMap::from([(same, 8)]), at(100));
+        far.square_prints(HashMap::from([(same, 8)]), at(200));
+        assert!(far.changed.is_empty(), "compared once a visit");
+        // out of range, then back: changed, still loading, not yet
+        far.square_prints(HashMap::new(), at(300));
+        far.square_prints(HashMap::from([(same, 8)]), at(400));
+        far.square_prints(HashMap::from([(same, 9)]), at(430));
+        far.square_prints(HashMap::from([(same, 9)]), at(470));
+        assert!(far.changed.is_empty(), "not quiet for a minute yet");
+        // quiet a minute on: pictured again, no other wait
+        far.square_prints(HashMap::from([(same, 9)]), at(490));
         assert_eq!(far.changed, HashSet::from([same]));
-        // pictured without a print: lately, it takes the one there now;
-        // long ago, it is pictured again to have one
-        let unprinted = Square { print: 0, ..square };
-        let lately = RegionSurvey::with(None, (0, 0), unix_now(), &unprinted, true).expect("survey");
-        let long_ago = RegionSurvey::with(None, (0, 0), 1, &unprinted, true).expect("survey");
-        far.surveys.put((7, 7), lately);
-        far.surveys.put((8, 8), long_ago);
-        let (new, old) = (((7, 7), (0, 0)), ((8, 8), (0, 0)));
+        // (a square of it with nothing kept: nothing to compare)
         far.changed.clear();
-        far.square_prints(HashMap::from([(new, 4), (old, 6)]), at(30_000));
-        far.square_prints(HashMap::from([(new, 4), (old, 6)]), at(30_100));
+        far.square_prints(HashMap::from([(other, 3)]), at(1000));
+        far.square_prints(HashMap::from([(other, 3)]), at(1100));
+        assert!(far.changed.is_empty());
+        // pictured without a print (from afar): this session, it takes the
+        // one there now; from an earlier session, it is pictured again once
+        let unprinted = Square { print: 0, ..square };
+        far.surveys
+            .put((7, 7), RegionSurvey::with(None, (0, 0), 1, &unprinted, true).expect("survey"));
+        far.surveys
+            .put((8, 8), RegionSurvey::with(None, (0, 0), 1, &unprinted, true).expect("survey"));
+        let (now, before) = (((7, 7), (0, 0)), ((8, 8), (0, 0)));
+        far.pictured.insert(now);
+        far.square_prints(HashMap::from([(now, 4), (before, 6)]), at(2000));
+        far.square_prints(HashMap::from([(now, 4), (before, 6)]), at(2100));
         assert_eq!(far.surveys.get((7, 7)).flatten().map(|s| s.prints[0]), Some(4));
-        assert_eq!(far.changed, HashSet::from([old]));
+        assert_eq!(far.changed, HashSet::from([before]));
     }
     use aurora_render::far_terrain::PICTURE;
 

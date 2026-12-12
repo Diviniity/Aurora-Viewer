@@ -123,10 +123,12 @@ impl MapSurveys {
     }
 
     /// How much of a cell its picture covers, in percent, for the maps'
-    /// tooltips; None while the pictures are off or it has none.
+    /// tooltips; None while the pictures are off, it has none, or it is
+    /// whole (a region pictured in full needs no line: human choice,
+    /// 2026-12-12).
     pub fn pictured(&self, cell: Cell) -> Option<u32> {
         let shown = self.shown.get(&cell).filter(|s| self.on && s.tex.is_some())?;
-        Some(percent_of(&shown.from.parts))
+        Some(percent_of(&shown.from.parts)).filter(|p| *p < 100)
     }
 
     /// The cells the maps asked for and have no picture of; the caller

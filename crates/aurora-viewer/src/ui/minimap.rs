@@ -1415,8 +1415,14 @@ impl MiniMap {
             }
         }
         self.dragging = interactive && resp.dragged();
-        if interactive && resp.hovered() && pan_drag {
+        // the hand shows on a press, or with Shift held; a locked map hovered
+        // keeps the plain pointer, as most of its use is hovering and
+        // clicking (human request, 2026-12-12)
+        if interactive && resp.hovered() && ui.input(|i| i.modifiers.shift) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if interactive && pan_drag && resp.is_pointer_button_down_on() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         if self.dragging {
             self.pan += resp.drag_delta();

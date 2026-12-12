@@ -76,14 +76,11 @@ pub fn object_print(global: (f64, f64), z: f32, scale: [f32; 3]) -> u64 {
     h
 }
 
-/// A square whose objects changed is surveyed again at most this often,
-/// once they stayed as they are for `CHANGED_STILL` (someone building or
-/// decorating is not followed move by move), and no more than one such
-/// square every `CHANGED_GAP` around the user, so that a busy build costs
-/// next to nothing.
-pub const CHANGED_AGAIN: Duration = Duration::from_secs(600);
+/// A square's objects are compared with its saved print once a visit (from
+/// the moment it comes in range: a teleport, a login, the user coming
+/// back), once they stayed as they are this long: what is still loading,
+/// or someone building, is not taken for a change.
 pub const CHANGED_STILL: Duration = Duration::from_secs(60);
-pub const CHANGED_GAP: Duration = Duration::from_secs(60);
 /// For the maps alone (far land off): a part kept on this PC is surveyed
 /// again only once its region's survey is this old, across sessions. A
 /// safety net only: a square whose objects changed is pictured again by its
