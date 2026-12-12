@@ -268,11 +268,12 @@ fn squares_in_reach(world: &World, eye: Vec3, reach: f32) -> Option<HashSet<far_
 
 /// The prints of `places` (`squares_in_reach`): their objects, but those
 /// that move by themselves (physical, temporary) and the attachments
-/// (`survey::object_print`). A square with nothing on it has a print too:
+/// (`survey::object_print`: where each stands, its size, how it is turned
+/// and its shape). A square with nothing on it has a print too:
 /// what is removed counts.
 fn square_prints(world: &World, places: &HashSet<far_terrain::survey::Place>) -> HashMap<far_terrain::survey::Place, u64> {
     use crate::build::edits::{FLAGS_TEMPORARY_ON_REZ, FLAGS_USE_PHYSICS};
-    use far_terrain::survey::object_print;
+    use far_terrain::survey::{object_print, shape_print};
     let mut prints: HashMap<_, u64> = places.iter().map(|p| (*p, 0)).collect();
     let Some((ox, oy)) = world.main_origin() else {
         return prints;
@@ -281,7 +282,7 @@ fn square_prints(world: &World, places: &HashSet<far_terrain::survey::Place>) ->
         if o.pcode != aurora_prim::params::LL_PCODE_VOLUME || o.update_flags & (FLAGS_USE_PHYSICS | FLAGS_TEMPORARY_ON_REZ) != 0 {
             continue;
         }
-        let (mut local, mut z) = (o.position, o.position.z);
+        let (mut local, mut z, mut turn) = (o.position, o.position.z, o.rotation);
         if o.parent_id != 0 {
             let Some(par) = world.objects.parent_of(o).and_then(|i| world.objects.get(i)) else {
                 continue;
@@ -291,13 +292,15 @@ fn square_prints(world: &World, places: &HashSet<far_terrain::survey::Place>) ->
             }
             local = par.position + par.rotation * o.position;
             z = local.z;
+            turn = par.rotation * o.rotation;
         }
         let Some(off) = world.region_offset(o.key.region) else {
             continue;
         };
         let g = (ox as f64 + (off.x + local.x) as f64, oy as f64 + (off.y + local.y) as f64);
         if let Some(print) = square_at(g).and_then(|place| prints.get_mut(&place)) {
-            *print = print.wrapping_add(object_print(g, z, o.scale.to_array()));
+            let shape = shape_print(&o.volume);
+            *print = print.wrapping_add(object_print(g, z, o.scale.to_array(), turn.to_array(), shape));
         }
     }
     prints

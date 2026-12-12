@@ -1510,11 +1510,11 @@ impl MiniMap {
         if opts.mini_objects {
             // as see-through as asked for the map shown: the viewer's own
             // pictures show the objects themselves (ui/map_surveys.rs)
-            let see_through = if tiles.surveys.on() {
+            let see_through = marks_see_through_forced().unwrap_or(if tiles.surveys.on() {
                 opts.mini_marks_see_through_pictures
             } else {
                 opts.mini_marks_see_through
-            };
+            });
             self.prims.draw(ui, rect, &view, world, opts, see_through, now);
         } else {
             self.prims = prims::Prims::default();
@@ -3037,5 +3037,39 @@ mod mark_tests {
             map.draw(ui, &p, &world, &mut tiles, &cam, &mut options, vec2(200.0, 200.0), true);
         });
         assert_eq!((options.mini_scale, map.demo_zoom), (MAP_SCALE_MAX, None));
+    }
+}
+
+/// `AURORA_MAP_MARKS_SEE_THROUGH=<0..100>`: how see-through the object marks
+/// are for this launch, over both maps, the saved values untouched (a test
+/// never leaves them changed for the next viewers).
+fn marks_see_through_forced() -> Option<f32> {
+    static FORCED: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        let value = std::env::var("AURORA_MAP_MARKS_SEE_THROUGH").ok()?;
+        let parsed = parse_see_through(&value);
+        if parsed.is_none() {
+            log::warn!("AURORA_MAP_MARKS_SEE_THROUGH={value}: a percentage from 0 to 100, the menu's values kept");
+        }
+        parsed
+    })
+}
+
+/// A percentage from 0 to 100 as a fraction.
+fn parse_see_through(value: &str) -> Option<f32> {
+    let percent: f32 = value.trim().trim_end_matches('%').trim().parse().ok()?;
+    (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
+}
+
+#[cfg(test)]
+mod see_through_tests {
+    #[test]
+    fn the_marks_see_through_of_a_launch_is_a_percentage() {
+        assert_eq!(super::parse_see_through("0"), Some(0.0));
+        assert_eq!(super::parse_see_through(" 50 "), Some(0.5));
+        assert_eq!(super::parse_see_through("100%"), Some(1.0));
+        assert_eq!(super::parse_see_through("101"), None);
+        assert_eq!(super::parse_see_through("-1"), None);
+        assert_eq!(super::parse_see_through("half"), None);
     }
 }

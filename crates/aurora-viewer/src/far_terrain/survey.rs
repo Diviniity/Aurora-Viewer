@@ -55,10 +55,15 @@ const PATIENCE: u8 = 3;
 pub const PRINTS_EVERY: Duration = Duration::from_secs(5);
 
 /// One object's share of its square's print (`FarTerrain::square_prints`):
-/// where it stands to the metre and how big it is to the half metre, so
-/// that what sways or turns in place counts for nothing. The shares are
-/// added, in any order.
-pub fn object_print(global: (f64, f64), z: f32, scale: [f32; 3]) -> u64 {
+/// where it stands to the metre, how big it is to the half metre, how it is
+/// turned to about a tenth (`turn`, the rotation in the region) and its
+/// shape (`shape_print`), so that what sways in place counts for nothing.
+/// The same data as the mini-map's object marks take their outlines from
+/// (ui/minimap/prims.rs): all of it in the object's update, nothing to
+/// download. The shares are added, in any order.
+pub fn object_print(global: (f64, f64), z: f32, scale: [f32; 3], turn: [f32; 4], shape: u64) -> u64 {
+    // q and -q are the same turn
+    let sign = if turn[3] < 0.0 { -1.0 } else { 1.0 };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let values = [
         global.0.round() as i64,
@@ -67,10 +72,55 @@ pub fn object_print(global: (f64, f64), z: f32, scale: [f32; 3]) -> u64 {
         (scale[0] * 2.0).round() as i64,
         (scale[1] * 2.0).round() as i64,
         (scale[2] * 2.0).round() as i64,
+        (turn[0] * sign * 10.0).round() as i64,
+        (turn[1] * sign * 10.0).round() as i64,
+        (turn[2] * sign * 10.0).round() as i64,
+        (turn[3] * sign * 10.0).round() as i64,
+        shape as i64,
     ];
     for v in values {
         for b in v.to_le_bytes() {
             h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+/// An object's shape for its print: its profile and path to the
+/// hundredth, its sculpt map or mesh.
+pub fn shape_print(volume: &aurora_prim::params::VolumeParams) -> u64 {
+    let (pr, pa) = (&volume.profile, &volume.path);
+    let hundredths = [
+        pr.begin,
+        pr.end,
+        pr.hollow,
+        pa.begin,
+        pa.end,
+        pa.scale[0],
+        pa.scale[1],
+        pa.shear[0],
+        pa.shear[1],
+        pa.twist_begin,
+        pa.twist_end,
+        pa.radius_offset,
+        pa.taper[0],
+        pa.taper[1],
+        pa.revolutions,
+        pa.skew,
+    ];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut add = |b: u8| h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+    add(pr.curve_type);
+    add(pa.curve_type);
+    for v in hundredths {
+        for b in ((v * 100.0).round() as i32).to_le_bytes() {
+            add(b);
+        }
+    }
+    if let Some(sculpt) = volume.sculpt {
+        add(sculpt.sculpt_type);
+        for b in sculpt.texture.as_bytes() {
+            add(*b);
         }
     }
     h
@@ -1083,14 +1133,50 @@ mod tests {
 
     #[test]
     fn an_object_counts_where_it_stands_not_how_it_sways() {
-        let p = object_print((256_010.2, 256_020.1), 22.3, [1.0, 2.0, 3.0]);
+        use aurora_prim::params::{SculptParams, VolumeParams};
+        let still = [0.0, 0.0, 0.0, 1.0];
+        let cube = shape_print(&VolumeParams::default());
+        let p = object_print((256_010.2, 256_020.1), 22.3, [1.0, 2.0, 3.0], still, cube);
+        let swayed = glam::Quat::from_rotation_z(0.03).to_array();
         assert_eq!(
             p,
-            object_print((256_010.4, 256_019.9), 22.1, [1.1, 2.1, 2.9]),
+            object_print((256_010.4, 256_019.9), 22.1, [1.1, 2.1, 2.9], swayed, cube),
             "the same, to the metre"
         );
-        assert_ne!(p, object_print((256_013.0, 256_020.1), 22.3, [1.0, 2.0, 3.0]), "moved");
-        assert_ne!(p, object_print((256_010.2, 256_020.1), 22.3, [4.0, 2.0, 3.0]), "resized");
+        assert_eq!(
+            p,
+            object_print((256_010.2, 256_020.1), 22.3, [1.0, 2.0, 3.0], [-0.0, -0.0, -0.0, -1.0], cube),
+            "-q"
+        );
+        assert_ne!(p, object_print((256_013.0, 256_020.1), 22.3, [1.0, 2.0, 3.0], still, cube), "moved");
+        assert_ne!(
+            p,
+            object_print((256_010.2, 256_020.1), 22.3, [4.0, 2.0, 3.0], still, cube),
+            "resized"
+        );
+        let turned = glam::Quat::from_rotation_z(0.8).to_array();
+        assert_ne!(
+            p,
+            object_print((256_010.2, 256_020.1), 22.3, [1.0, 2.0, 3.0], turned, cube),
+            "turned"
+        );
+        let mut hollow = VolumeParams::default();
+        hollow.profile.hollow = 0.5;
+        assert_ne!(cube, shape_print(&hollow), "hollowed");
+        let mesh = VolumeParams {
+            sculpt: Some(SculptParams {
+                texture: uuid::Uuid::from_u128(7),
+                sculpt_type: 5,
+            }),
+            ..VolumeParams::default()
+        };
+        assert_ne!(cube, shape_print(&mesh), "a mesh");
+        let mut other = mesh;
+        other.sculpt = Some(SculptParams {
+            texture: uuid::Uuid::from_u128(8),
+            sculpt_type: 5,
+        });
+        assert_ne!(shape_print(&mesh), shape_print(&other), "another mesh");
     }
 
     #[test]
