@@ -82,6 +82,9 @@ use std::time::Instant;
 use uuid::Uuid;
 
 // llagentcamera.cpp
+/// mThirdPersonHeadOffset (LLAgentCamera): what a third-person view is
+/// measured from, above the avatar's root.
+const THIRD_PERSON_HEAD_OFFSET: Vec3 = Vec3::Z;
 const MIN_ZOOM_FRACTION: f32 = 0.25;
 const MAX_ZOOM_FRACTION: f32 = 8.0;
 const CAMERA_ZOOM_HALF_LIFE: f32 = 0.07;
@@ -296,6 +299,20 @@ struct AvatarFrame {
     /// The vehicle's FLAGS_CAMERA_DECOUPLED (VEHICLE_FLAG_CAMERA_DECOUPLED):
     /// the mouselook aim stays in the world instead of the seat.
     camera_decoupled: bool,
+    /// The pelvis fixup inside `root` that a seated third-person view leaves
+    /// out: a seated root is the seat's position plus hover (LLVOAvatar::
+    /// updateRootPositionAndRotation, Second Life viewer and Firestorm,
+    /// indra/newview/llvoavatar.cpp), only a standing one adds the fixup.
+    /// Zero when standing. Mouselook measures from the rendered eye, so it
+    /// keeps the fixup (#6209).
+    seated_fixup: Vec3,
+}
+
+impl AvatarFrame {
+    /// The root a third-person view is measured from.
+    fn third_person_root(&self) -> Vec3 {
+        self.root - self.seated_fixup
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -610,6 +627,7 @@ impl Default for Camera {
                 seat: None,
                 seat_id: None,
                 camera_decoupled: false,
+                seated_fixup: Vec3::ZERO,
             },
             head: start + Vec3::Z * 0.7,
             draw_distance: 128.0,
@@ -767,9 +785,8 @@ impl Camera {
         };
         let inverse = rotation.inverse();
         // mThirdPersonHeadOffset, as `update` places the camera
-        let head = if self.avatar.seat.is_some() { Vec3::ZERO } else { Vec3::Z };
         (
-            inverse * (self.position - self.avatar.root - head),
+            inverse * (self.position - self.avatar.third_person_root() - THIRD_PERSON_HEAD_OFFSET),
             inverse * (self.target - self.avatar.position),
         )
     }
@@ -2585,10 +2602,12 @@ impl Camera {
     }
 
     /// What the avatar's own view is measured from: the avatar's root and
-    /// mThirdPersonHeadOffset (none when seated).
+    /// mThirdPersonHeadOffset, seated or not: LLAgentCamera::
+    /// calcCameraPositionTargetGlobal (Second Life viewer and Firestorm,
+    /// indra/newview/llagentcamera.cpp) clears it in mouselook only, so a
+    /// seated third-person camera keeps its metre (#6209).
     fn view_base(&self, s: &CameraSettings, f: &FrameInput) -> Vec3 {
-        let head_offset = if self.avatar.seat.is_some() { Vec3::ZERO } else { Vec3::Z };
-        self.avatar.root + head_offset + self.third_person_joint_delta(s, f.follow_joint_offset)
+        self.avatar.third_person_root() + THIRD_PERSON_HEAD_OFFSET + self.third_person_joint_delta(s, f.follow_joint_offset)
     }
 
     /// From there to the camera of the avatar's own view, before the
@@ -3682,6 +3701,7 @@ fn avatar_frame(world: &World, s: &CameraSettings, now: Instant) -> AvatarFrame 
         seat: None,
         seat_id: None,
         camera_decoupled: false,
+        seated_fixup: Vec3::ZERO,
     };
     let id = world.agent_id;
     let Some(idx) = world.objects.index_of_uuid(&id) else {
@@ -3723,6 +3743,7 @@ fn avatar_frame(world: &World, s: &CameraSettings, now: Instant) -> AvatarFrame 
             .and_then(|p| world.objects.get(p))
             .map(|o| o.full_id),
         camera_decoupled,
+        seated_fixup: if seat.is_some() { axis * shape } else { Vec3::ZERO },
     }
 }
 
@@ -4451,6 +4472,25 @@ mod tests {
                         "seated {seated}, {mode}, frame {i}, hover {height}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_seated_third_person_view_leaves_the_pelvis_fixup_out_of_its_root() {
+        for seated in [false, true] {
+            let mut world = hover_world(seated);
+            let id = world.agent_id;
+            let settings = CameraSettings::default();
+            let bare = avatar_frame(&world, &settings, Instant::now());
+            world.avatar_shape_dz.insert(id, 0.17);
+            let fixed = avatar_frame(&world, &settings, Instant::now());
+            // the rendered root and the mouselook eye keep the fixup
+            assert!((fixed.root - bare.root).length() > 0.16);
+            if seated {
+                assert!(fixed.third_person_root().abs_diff_eq(bare.third_person_root(), 1e-5));
+            } else {
+                assert!(fixed.third_person_root().abs_diff_eq(fixed.root, 1e-6));
             }
         }
     }
@@ -5927,8 +5967,9 @@ mod tests {
         let seated = Scene::seated_agent_position(&w, Instant::now()).expect("seated");
         assert!(seated.distance(stood) > 5.0, "{seated:?}");
         // CameraOffsetRearView (-3, 0, 0.75) and FocusOffsetRearView (1, 0, 1),
-        // without the head offset of a standing avatar
-        assert!((cam.position.distance(seated) - 3.09).abs() < 0.05, "{:?}", cam.position);
+        // with the head offset (0, 0, 1) a seated third-person camera keeps
+        // (#6209): the camera is 1.75 above the seat, the focus 1 above it
+        assert!((cam.position.distance(seated) - 3.47).abs() < 0.05, "{:?}", cam.position);
         assert!((cam.target.distance(seated) - 1.41).abs() < 0.05, "{:?}", cam.target);
     }
 
