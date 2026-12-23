@@ -85,6 +85,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # test build: the fork lacks upstream's recent version tags
+      - name: Upstream version tags
+        shell: bash
+        run: |
+          git fetch --quiet --tags https://github.com/Aurora-Viewer/Aurora-Viewer.git
+          git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --long --abbrev=9
       - name: Rust stable
         run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -172,6 +178,26 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
+      # test build: a dry run keeps no Windows package of its own
+      - name: Dry-run package
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        run: |
+          $dir = "Aurora-Viewer-$env:TAG-windows-x64"
+          ./scripts/package.ps1 -Exe target/release/aurora-viewer.exe -Out $dir
+          Compress-Archive -Path $dir -DestinationPath "$dir.zip"
+          $hash = (Get-FileHash -LiteralPath "$dir.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $dir.zip" | Set-Content -LiteralPath "$dir.zip.sha256" -Encoding utf8NoBOM
+      - name: Dry-run viewer
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: viewer-windows-dry-run
+          path: |
+            Aurora-Viewer-dry-run-windows-x64.zip
+            Aurora-Viewer-dry-run-windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
       - name: Dry-run symbols
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -241,8 +267,7 @@ jobs:
   # version). Ubuntu 24.04: glibc 2.39, so current distributions (Arch,
   # Fedora, Ubuntu 24.04 and later) run it.
   linux:
-    needs: windows
-    if: ${{ !cancelled() && (needs.windows.result == 'success' || github.event_name == 'pull_request') }}
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ inputs.tag || github.event_name == 'push' && github.ref_name || 'dry-run' }}
@@ -256,6 +281,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libudev-dev libxkbcommon-dev libwayland-dev
+      # test build: the fork lacks upstream's recent version tags
+      - name: Upstream version tags
+        shell: bash
+        run: |
+          git fetch --quiet --tags https://github.com/Aurora-Viewer/Aurora-Viewer.git
+          git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --long --abbrev=9
       - name: Rust stable
         run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -363,8 +394,7 @@ jobs:
   # Privacy & Security. The updater does not install it: the viewer points
   # to the release page, as on Linux.
   macos:
-    needs: windows
-    if: ${{ !cancelled() && (needs.windows.result == 'success' || github.event_name == 'pull_request') }}
+    if: github.event_name == 'pull_request'
     runs-on: macos-15
     env:
       TAG: ${{ inputs.tag || github.event_name == 'push' && github.ref_name || 'dry-run' }}
@@ -376,6 +406,12 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # test build: the fork lacks upstream's recent version tags
+      - name: Upstream version tags
+        shell: bash
+        run: |
+          git fetch --quiet --tags https://github.com/Aurora-Viewer/Aurora-Viewer.git
+          git describe --tags --match 'v[0-9]*.[0-9]*.[0-9]*' --long --abbrev=9
       - name: Rust stable
         run: rustup toolchain install --profile minimal --no-self-update
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
