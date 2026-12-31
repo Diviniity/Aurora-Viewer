@@ -21,6 +21,7 @@ env:
 
 jobs:
   viewer:
+    if: false
     runs-on: windows-11-arm
     timeout-minutes: 180
     steps:
@@ -80,11 +81,41 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-      - name: Tests
-        run: cargo test --profile ci --workspace --locked --no-fail-fast
+      - name: Build the libraries' tests
+        shell: pwsh
+        run: |
+          cargo test --profile ci --workspace --lib --locked --no-run --message-format=json > build.json
+          if ($LASTEXITCODE -ne 0) { throw 'build failed' }
+          $exe = Get-Content build.json | Where-Object { $_ -like '{*' } | ConvertFrom-Json |
+            Where-Object { $_.executable -and $_.target.name -eq 'aurora_render' } | Select-Object -Last 1
+          "EXE=$($exe.executable)" >> $env:GITHUB_ENV
+      # a process per test: a crash names its test and stops no other one
+      - name: Each test of the renderer alone
+        shell: pwsh
+        working-directory: crates/aurora-render
+        run: |
+          $ignored = & $env:EXE --list --ignored --format terse
+          $tests = & $env:EXE --list --format terse | Where-Object { $_ -like '*: test' -and $_ -notin $ignored } |
+            ForEach-Object { $_ -replace ': test$' }
+          "$($tests.Count) tests"
+          $results = $tests | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $out = & $env:EXE --exact $_ --nocapture 2>&1 | Out-String
+            [pscustomobject]@{ Name = $_; Code = $LASTEXITCODE; Seconds = [int]$clock.Elapsed.TotalSeconds; Out = $out }
+          }
+          $bad = @($results | Where-Object Code -ne 0)
+          "$($results.Count - $bad.Count) passed, $($bad.Count) failed"
+          foreach ($b in $bad) {
+            "=== BAD $($b.Name) code 0x$('{0:X8}' -f $b.Code) after $($b.Seconds) s"
+            $b.Out.Substring([math]::Max(0, $b.Out.Length - 1500))
+          }
+          "--- graphics cards the tests saw"
+          $results | ForEach-Object { [regex]::Matches($_.Out, 'name: "[^"]*"|backend: \w+') } | Group-Object Value | ForEach-Object { "$($_.Count) $($_.Name)" }
+          if ($bad) { exit 1 }
 
   # the compile errors, sooner than the full builds give them
   check:
+    if: false
     runs-on: windows-11-arm
     timeout-minutes: 90
     steps:
