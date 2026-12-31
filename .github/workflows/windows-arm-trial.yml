@@ -5,8 +5,8 @@
 name: Windows ARM trial
 
 on:
-  push:
-    branches: [chore/windows-arm-trial]
+  pull_request:
+    branches: [test/windows-arm-base]
 
 permissions:
   contents: read
