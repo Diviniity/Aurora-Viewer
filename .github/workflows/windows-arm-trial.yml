@@ -1,0 +1,83 @@
+# Trial only, for a fork: does the viewer build, and do its tests pass, on
+# Windows on ARM (aarch64-pc-windows-msvc)? Publishes no release. The version
+# has commits after its tag, so the build never offers nor installs an update
+# (the published packages are x64).
+name: Windows ARM trial
+
+on:
+  push:
+    branches: [chore/windows-arm-trial]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-arm-trial
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  viewer:
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Version tags of the main repository
+        run: git fetch --quiet --tags --force https://github.com/Aurora-Viewer/Aurora-Viewer.git
+      - name: Tools of this machine
+        shell: pwsh
+        run: |
+          foreach ($t in 'rustup', 'cmake', 'clang', 'nasm', 'ninja', 'python') {
+            $c = Get-Command $t -ErrorAction SilentlyContinue
+            "${t}: $(if ($c) { $c.Source } else { 'missing' })"
+          }
+          Get-PSDrive C, D -ErrorAction SilentlyContinue | Format-Table Name, Used, Free
+          "$env:PROCESSOR_ARCHITECTURE, $([Environment]::ProcessorCount) processors"
+      - name: Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'rustup failed' }
+          rustc -vV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: cargo build --release --locked -p aurora-viewer --features xr-static-loader
+      - name: Package
+        shell: pwsh
+        run: |
+          $exe = 'target/release/aurora-viewer.exe'
+          $bytes = [IO.File]::ReadAllBytes((Resolve-Path $exe))
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+          'machine 0x{0:X4} (0xAA64 is ARM64), {1} MB' -f $machine, [math]::Round($bytes.Length / 1MB)
+          if ($machine -ne 0xAA64) { throw 'not an ARM64 program' }
+          & $exe --version --language=en | Out-String
+          ./scripts/package.ps1 -Exe $exe -Out Aurora-Viewer-windows-arm64-trial
+          Get-Content Aurora-Viewer-windows-arm64-trial/aurora-install.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Aurora-Viewer-windows-arm64-trial
+          path: Aurora-Viewer-windows-arm64-trial
+          retention-days: 7
+          if-no-files-found: error
+
+  tests:
+    runs-on: windows-11-arm
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        run: rustup toolchain install --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Tests
+        run: cargo test --profile ci --workspace --locked --no-fail-fast
