@@ -1160,9 +1160,10 @@ fn link_tip(url: &str, copy: bool) -> String {
     format!("{action}\n{url}")
 }
 
-/// "Preview hidden · Show".
+/// "Preview hidden · Show", on a second line where the message is too narrow
+/// for it: in Ukrainian it is 267 points wide.
 fn hidden_line(ui: &mut egui::Ui, p: &Palette, pv: &mut Previews, k: u64) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let (r, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
         paint_icon(ui.painter(), "eye-off", r, p.muted_dim);
@@ -1750,6 +1751,30 @@ mod tests {
             }
         }
         assert!(past.is_empty(), "{past:#?}");
+    }
+
+    /// The line of a hidden preview wraps, "Show" at its end included, in
+    /// every language: the room is a little narrower than the line itself,
+    /// which in English is short enough for the least message.
+    #[test]
+    fn the_line_of_a_hidden_preview_wraps() {
+        let p = crate::theme::Theme::default().palette();
+        let mut frames = crate::ui::widgets::elide_tests::Frames::new();
+        let mut width_in = |room: f32| {
+            let mut used = 0.0;
+            for _ in 0..2 {
+                frames.run(Vec::new(), |ui| {
+                    let at = egui::Rect::from_min_size(ui.max_rect().min, Vec2::new(room, 800.0));
+                    let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(at).layout(egui::Layout::top_down(egui::Align::Min)));
+                    hidden_line(&mut ui, &p, &mut Previews::default(), 0);
+                    used = ui.min_rect().width();
+                });
+            }
+            used
+        };
+        let room = width_in(900.0) - 12.0;
+        let used = width_in(room);
+        assert!(used <= room + 0.5, "{used} in a room of {room}");
     }
 
     #[test]
