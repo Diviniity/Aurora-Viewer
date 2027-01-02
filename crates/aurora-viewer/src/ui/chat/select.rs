@@ -692,6 +692,19 @@ pub fn hidden(text: &str) {
     });
 }
 
+/// Text of the line that nothing draws and that belongs to no piece: the sign
+/// of a quoted line and the line breaks around it (`quote.rs`). A selection
+/// that goes over it copies it; one that ends at the piece before it does
+/// not, unlike [`hidden`].
+pub fn unseen(text: &str) {
+    CURRENT.with_borrow_mut(|c| {
+        if let Some(c) = c.as_mut() {
+            c.chars += text.chars().count();
+            c.text.push_str(text);
+        }
+    });
+}
+
 /// [`atom_end`] for a piece that may wrap (a link, [`row_rects`]): selected,
 /// its background is under each of its rows, not under their union, which
 /// covered the sender's name before a link that started on the name's row
@@ -757,6 +770,9 @@ pub fn hit(rows: &[Row], pos: Pos2) -> Option<(Point, &str)> {
     Some((Point::text(row.seq, at), &row.text))
 }
 
+/// How far around a piece of a line's head a press still counts as on it.
+pub const HEAD_MARGIN: f32 = 2.0;
+
 /// Whether `pos` is on a line's head, before its text, as the head starts
 /// the line in Firestorm's transcript: on a piece of it, above the text's
 /// first row (the head of a group, its picture), or left of the head on
@@ -777,7 +793,7 @@ fn on_head(row: &Row, pos: Pos2) -> bool {
     }
     row.heads
         .iter()
-        .any(|h| h.expand(2.0).contains(pos) || (h.y_range().contains(pos.y) && pos.x <= h.right()))
+        .any(|h| h.expand(HEAD_MARGIN).contains(pos) || (h.y_range().contains(pos.y) && pos.x <= h.right()))
 }
 
 /// What a double click at `pos` selects, like LLTextEditor::handleDoubleClick

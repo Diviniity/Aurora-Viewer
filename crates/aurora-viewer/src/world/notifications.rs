@@ -1,25 +1,34 @@
 // Original copyright notices of the code this file ports or follows, from the
 // Second Life viewer and Firestorm sources (indra/):
-//   llcommon/llassettype.cpp, llcommon/llassettype.h,
-//   newview/llavataractions.cpp, newview/llavataractions.h,
-//   newview/llfloaterimnearbychathandler.cpp,
-//   newview/llfloaterimnearbychathandler.h, newview/llimprocessing.cpp,
-//   newview/llimview.cpp, llmessage/llinstantmessage.h,
-//   llui/llnotificationsutil.cpp, llui/llnotificationsutil.h,
-//   newview/llnotificationtiphandler.cpp, newview/llscreenchannel.cpp,
-//   newview/llscreenchannel.h, newview/llscriptfloater.cpp,
-//   newview/llscriptfloater.h, newview/llscriptruntimeperms.h,
-//   llui/lltextbase.cpp, llui/lltextbase.h, llui/lltexteditor.cpp,
-//   llui/lltexteditor.h, newview/lltoastgroupnotifypanel.cpp,
-//   newview/lltoastgroupnotifypanel.h, newview/lltoastscripttextbox.cpp,
-//   newview/lltoastscripttextbox.h, llui/llurlentry.cpp,
-//   newview/llviewermessage.cpp, llwindow/llwindowwin32.cpp,
-//   llwindow/llwindowwin32.h
+//   [Firestorm] llcommon/llassettype.cpp, llcommon/llassettype.h,
+//     newview/llnotificationalerthandler.cpp,
+//     newview/llnotificationofferhandler.cpp,
+//     newview/llavataractions.cpp, newview/llavataractions.h,
+//     newview/llfloaterimnearbychathandler.cpp,
+//     newview/llfloaterimnearbychathandler.h, newview/llimprocessing.cpp,
+//     newview/llimview.cpp, llmessage/llinstantmessage.h,
+//     llui/llnotificationsutil.cpp, llui/llnotificationsutil.h,
+//     newview/llnotificationtiphandler.cpp,
+//     newview/llscreenchannel.cpp, newview/llscreenchannel.h,
+//     newview/llscriptfloater.cpp, newview/llscriptfloater.h,
+//     newview/llscriptruntimeperms.h, newview/llsyswellwindow.cpp,
+//     llui/lltextbase.cpp, llui/lltextbase.h, llui/lltexteditor.cpp,
+//     llui/lltexteditor.h, newview/lltoastgroupnotifypanel.cpp,
+//     newview/lltoastgroupnotifypanel.h, newview/lltoastscripttextbox.cpp,
+//     newview/lltoastscripttextbox.h, llui/llurlentry.cpp,
+//     newview/llviewermessage.cpp, llwindow/llwindowwin32.cpp,
+//     llwindow/llwindowwin32.h
 //     Copyright (C) 2009-2018, Linden Research, Inc.
 //     originally LGPL 2.1 only
 //     with changes by Kitty Barnett (RLVa:KB, @startim and @shownames checks)
-//   newview/skins/default/xui/en/notifications.xml,
-//   newview/skins/default/xui/en/panel_notify_textbox.xml
+//     with changes by Ansariel Hiller (FS:Ansariel, optional legacy
+//     notification well and its Close All)
+//   [Second Life viewer] llui/llnotifications.cpp,
+//     newview/llfloaternotificationstabbed.cpp
+//     Copyright (C) 2010-2015, Linden Research, Inc.
+//     originally LGPL 2.1 only
+//   [Firestorm] newview/skins/default/xui/en/notifications.xml,
+//     newview/skins/default/xui/en/panel_notify_textbox.xml
 //     Copyright (C) Linden Research, Inc. and The Phoenix Firestorm Project, Inc.
 //     originally the sources' LICENSE (LGPL 2.1)
 // Firestorm's changes to these sources: Copyright (C) The Phoenix Firestorm
@@ -179,7 +188,7 @@ pub fn group_fee_line(fee: i32) -> String {
 /// The binary bucket of a group invitation (invite_bucket_t,
 /// process_improved_im in indra/newview/llimprocessing.cpp, originally
 /// LGPL 2.1): the membership fee, a big-endian S32, then the role id.
-/// None when it is not that size.
+/// None when it is not that size: the invitation is dropped then.
 pub fn group_invite_fee(bucket: &[u8]) -> Option<i32> {
     if bucket.len() != 20 {
         return None;
@@ -211,6 +220,8 @@ pub enum Kind {
 #[derive(Debug, Clone)]
 pub enum Data {
     None,
+    /// A timer of Quick Find ended: the name typed for it is saved nowhere.
+    Timer,
     /// A resident requests the active RLVa restrictions or exceptions.
     RlvaQuery {
         from: Uuid,
@@ -352,6 +363,10 @@ pub enum Data {
         ready: bool,
         blocked: bool,
     },
+    /// Ray tracing is paused for want of video memory (app/busy_pause.rs):
+    /// its button opens Preferences on the first setting its text names; no
+    /// button with none.
+    GraphicsRoom(Option<crate::room_setting::RoomSetting>),
     /// Our avatar complexity, and how many people around may not see us
     /// fully (AgentComplexity / AgentComplexityWithVisibility, notifytips
     /// with no log): a toast only, for ShowMyComplexityChanges seconds
@@ -359,6 +374,9 @@ pub enum Data {
     Complexity {
         seconds: u32,
     },
+    /// The song the parcel's radio plays now (Preferences › Sound › Music
+    /// title on "Notification", `Notifications::play_song`).
+    Song,
 }
 
 /// What the question of an experience shows besides the permissions.
@@ -504,7 +522,7 @@ impl Notification {
     /// it was about can be opened).
     pub fn history_entry(&self, outcome: Outcome) -> Entry {
         let follow = match &self.data {
-            Data::None | Data::GroupNotice { .. } | Data::RegionMessage { .. } => Follow::Restore,
+            Data::None | Data::GroupNotice { .. } | Data::RegionMessage { .. } | Data::GraphicsRoom(_) => Follow::Restore,
             Data::Message { session, .. } => Follow::Conversation(*session),
             Data::Lure { from, .. } => place_link(&self.body).map_or(Follow::Conversation(*from), Follow::Place),
             Data::TeleportRequest { from, .. } | Data::Friend { from, .. } | Data::CallingCard { from, .. } => Follow::Conversation(*from),
@@ -524,16 +542,35 @@ impl Notification {
             follow,
             // (`Notifications::take_departures` knows)
             named: false,
+            room: match self.data {
+                Data::GraphicsRoom(setting) => setting,
+                _ => None,
+            },
+            song: matches!(self.data, Data::Song),
         }
     }
 
     /// Needs an answer (stays until answered).
     pub fn interactive(&self) -> bool {
         match &self.data {
-            Data::None | Data::Presence { .. } | Data::Message { .. } | Data::Delivery { .. } | Data::RegionMessage { .. } => false,
+            Data::None
+            | Data::Timer
+            | Data::Presence { .. }
+            | Data::Message { .. }
+            | Data::Delivery { .. }
+            | Data::GraphicsRoom(_)
+            | Data::RegionMessage { .. }
+            | Data::Song => false,
             Data::GroupNotice { .. } => self.offered_attachment().is_some(),
             _ => true,
         }
+    }
+
+    /// Raises the number on the bell, in both styles: unread, and not a song
+    /// of the radio, which would raise it every few minutes for nothing to
+    /// do (#7765).
+    pub fn counts(&self) -> bool {
+        !self.read && !matches!(self.data, Data::Song)
     }
 
     /// A group notice's attachment still offered (neither saved nor declined).
@@ -560,6 +597,54 @@ impl Notification {
         )
     }
 
+    /// What "Clear all" leaves in "To do" (#6326): what the reference
+    /// viewers never put in their notification well, so that its "Close all"
+    /// never reaches it.
+    /// - An offer answered from the conversation with its sender:
+    ///   friendship, teleport offer and request, a resident's inventory
+    ///   offer, an RLVa @list query (OfferFriendship, TeleportOffered,
+    ///   TeleportRequest, UserGiveItem, RLVaListRequested carry log_to_im
+    ///   and a form in notifications.xml; LLOfferHandler::processNotification,
+    ///   Firestorm indra/newview/llnotificationofferhandler.cpp, gives their
+    ///   toast `can_be_stored = !add_notif_to_im`). It stays answerable.
+    /// - A scripted object's window, an incoming call and the live count of
+    ///   a region restart (the script floaters of LLScriptFloaterManager,
+    ///   LLIncomingCallDialog, the RegionRestart alert).
+    /// - What is an alert window there: a teleport stopped by the content
+    ///   rating (TeleportEntryAccessBlocked_ChangeAndReTeleport and the
+    ///   like, alertmodal) and a new version (PromptOptionalUpdate, alert).
+    ///   LLAlertHandler::processNotification (Firestorm,
+    ///   indra/newview/llnotificationalerthandler.cpp) gives them a dialog
+    ///   that never fades into the well. Neither is offered again by
+    ///   itself: the teleport would have to be started over, and the
+    ///   periodic check tells of a version once.
+    /// - The cost question of a group invitation whose Accept was pressed
+    ///   (JoinGroupCanAfford, alertmodal): the resident is in the middle of
+    ///   answering it, and the invitation it replaced would be lost. The
+    ///   invitation itself (JoinGroup, a stored notification) is cleared.
+    ///
+    /// One deliberate difference: a script's permission question
+    /// (ScriptQuestion) is a stored toast there, which "Close all" cancels;
+    /// Aurora keeps it, as it treats it as a scripted object's window
+    /// (`stays_until_answered`), so that a mass clear never leaves an
+    /// object waiting on a question the resident did not see.
+    pub fn kept_by_clear_all(&self) -> bool {
+        self.stays_until_answered()
+            || matches!(
+                self.data,
+                Data::Friend { .. }
+                    | Data::Lure { .. }
+                    | Data::TeleportRequest { .. }
+                    | Data::Inventory { .. }
+                    | Data::RlvaQuery { .. }
+                    | Data::Call { .. }
+                    | Data::RegionRestart
+                    | Data::MaturityChange { .. }
+                    | Data::Update { .. }
+                    | Data::Group { confirming: true, .. }
+            )
+    }
+
     /// Clicking the card itself acts (opens the conversation): a friend
     /// online opens an IM (LLAvatarActions::startIM, respond_on_mousedown),
     /// a message its conversation.
@@ -573,6 +658,7 @@ impl Notification {
     pub fn close_declines(&self) -> bool {
         match &self.data {
             Data::None
+            | Data::Timer
             | Data::Url(_)
             | Data::Presence { .. }
             | Data::Message { .. }
@@ -580,7 +666,9 @@ impl Notification {
             | Data::RegionMessage { .. }
             | Data::CallingCard { .. }
             | Data::Permissions { .. }
-            | Data::Delivery { .. } => false,
+            | Data::GraphicsRoom(_)
+            | Data::Delivery { .. }
+            | Data::Song => false,
             Data::Inventory { object, .. } => object.is_nil(),
             // closing the notice's toast declines its attachment
             // (LLToastGroupNotifyPanel::close, IOR_DECLINE)
@@ -607,6 +695,11 @@ pub enum Response {
     Button(usize),
     /// llTextBox: send the typed text.
     SendText,
+    /// llTextBox: drop the window and the typed text, without replying
+    /// (LLToastScriptTextbox::onClickIgnore, Second Life viewer,
+    /// indra/newview/lltoastscripttextbox.cpp). Not `Dismiss`: in the Legacy
+    /// style, a toast closed by its cross only hides and waits in the list.
+    Ignore,
     OpenUrl,
     /// The card itself was clicked: open what it is about (`Notification::opens`).
     Open,
@@ -674,6 +767,8 @@ pub struct Notifications {
     /// a notification once, and nothing rewrites a notification already
     /// shown when a restriction comes or goes.
     settled: HashSet<u64>,
+    /// The song `pause_song` put away, until it is heard again.
+    paused_song: Option<String>,
 }
 
 const MAX: usize = 100;
@@ -828,13 +923,30 @@ impl Notifications {
             quiet: false,
             maturity: 0,
         });
-        if self.list.len() > MAX {
-            // drop the oldest that needs no answer
-            if let Some(i) = self.list.iter().position(|n| !n.interactive()) {
-                self.list.remove(i);
-            } else {
-                self.list.remove(0);
-            }
+        // the song of the radio has a place of its own beside them: it takes
+        // no other notice's, and none takes it (#7765)
+        let song = |n: &Notification| matches!(n.data, Data::Song);
+        let max = MAX + usize::from(self.list.iter().any(song));
+        if self.list.len() > max {
+            // the oldest that needs no answer goes, then the oldest question
+            // of a script: an offer, an alert are not lost to objects that
+            // ask without end. Nothing but offers left, news that need no
+            // answer (a friend online, a message, the complexity notice) and
+            // a script's question go themselves, and only another offer takes
+            // the oldest one's place. The first three go before a script's
+            // question too, which an alert does replace
+            let (older, new) = self.list.split_at(max);
+            let news = |n: &Notification| !song(n) && (!n.interactive() || matches!(n.data, Data::Complexity { .. }));
+            let script = |n: &Notification| matches!(n.data, Data::Dialog { .. } | Data::TextBox { .. } | Data::Url { .. });
+            let passing = |n: &Notification| matches!(n.data, Data::Presence { .. } | Data::Message { .. } | Data::Complexity { .. });
+            let i = older
+                .iter()
+                .position(news)
+                .or_else(|| new.iter().all(passing).then_some(max))
+                .or_else(|| older.iter().position(script))
+                .or_else(|| new.iter().all(|n| news(n) || script(n)).then_some(max))
+                .unwrap_or_else(|| older.iter().position(|n| !song(n)).unwrap_or(0));
+            self.list.remove(i);
         }
         self.next
     }
@@ -925,6 +1037,56 @@ impl Notifications {
         Some(id)
     }
 
+    /// Announce the song the radio plays now: it takes the place in "To do"
+    /// of the one before, which leaves for the history (#7765).
+    ///
+    /// Firestorm shows a title as a passing tip, neither counted nor kept
+    /// (StreamMetadata, a notifytip of
+    /// indra/newview/skins/default/xui/en/notifications.xml). Keeping the song
+    /// that plays in "To do" and the earlier ones in the history is Aurora's
+    /// own addition.
+    pub fn play_song(&mut self, label: impl Into<String>, song: impl Into<String>) -> u64 {
+        self.end_song();
+        self.push(Kind::Info, label, song, Data::Song)
+    }
+
+    /// The song of "To do" is over (the next one, the music stopped, its
+    /// title no longer shown as a notification): it leaves for the history.
+    pub fn end_song(&mut self) {
+        self.paused_song = None;
+        let song = |n: &Notification| matches!(n.data, Data::Song);
+        if self.list.iter().any(song) {
+            self.snapshot_fresh(song);
+            self.list.retain(|n| !song(n));
+        }
+    }
+
+    /// The station of the song fell silent, or gives no title for now: the
+    /// song leaves "To do" like one that is over, and is remembered in case
+    /// the same one is heard again (`World::resume_song`). One the user
+    /// closed meanwhile is not.
+    pub fn pause_song(&mut self) {
+        let playing = self.list.iter().find(|n| matches!(n.data, Data::Song)).map(|n| n.body.clone());
+        if playing.is_some() {
+            self.end_song();
+            self.paused_song = playing;
+        }
+    }
+
+    /// The song `pause_song` put away, once.
+    pub fn take_paused_song(&mut self) -> Option<String> {
+        self.paused_song.take()
+    }
+
+    /// A song heard again after a silence: back in "To do", without a toast
+    /// since it was already announced.
+    pub fn resume_song(&mut self, label: impl Into<String>, song: impl Into<String>) {
+        let id = self.play_song(label, song);
+        if let Some(n) = self.list.iter_mut().find(|n| n.id == id) {
+            n.quiet = true;
+        }
+    }
+
     /// A message of a conversation out of sight: it replaces the entry of
     /// that conversation still waiting (a new toast, the count of messages
     /// since it was last read), so that a chatty friend fills one card.
@@ -978,7 +1140,7 @@ impl Notifications {
     }
 
     pub fn unread(&self) -> usize {
-        self.listed().filter(|n| !n.read).count()
+        self.listed().filter(|n| n.counts()).count()
     }
 
     pub fn mark_all_read(&mut self) {
@@ -998,6 +1160,44 @@ impl Notifications {
     /// Remove everything that does not wait for an answer.
     pub fn clear_info(&mut self) {
         self.list.retain(|n| n.interactive());
+    }
+
+    /// "Clear all" of the Notifications window's To do tab (#6326): every
+    /// notice the notification well would hold leaves for the history, the
+    /// ones that wait for an answer included (a group invitation, a group
+    /// notice's attachment, a calling card), with no answer sent. Port of
+    /// LLNotificationWellWindow::closeAll (Firestorm,
+    /// indra/newview/llsyswellwindow.cpp) and of the Second Life viewer's
+    /// LLFloaterNotificationsTabbed::closeAllOnCurrentTab
+    /// (indra/newview/llfloaternotificationstabbed.cpp): each item goes
+    /// through onItemClose, whose LLScreenChannel::killToastByNotificationID
+    /// cancels the notification (LLNotifications::cancel) without calling
+    /// its responder, so it is neither accepted nor declined, only left
+    /// unanswered (the history says "Ignored"). What `kept_by_clear_all`
+    /// names stays, and a toast-only question too.
+    pub fn clear_all(&mut self) {
+        self.snapshot_fresh(|n| !n.kept_by_clear_all() && !leaves_no_history(&n.data));
+        self.list.retain(|n| n.kept_by_clear_all() || (n.transient && n.interactive()));
+    }
+
+    /// Before the notices that `leaves` picks leave the list: one that
+    /// arrived in this frame is not in `seen` yet, and `take_departures`
+    /// only collects what it has seen. Snapshot it now, so that it still
+    /// reaches the history.
+    fn snapshot_fresh(&mut self, leaves: impl Fn(&Notification) -> bool) {
+        let fresh: Vec<_> = self
+            .listed()
+            .filter(|n| leaves(n))
+            .filter(|n| !self.seen.iter().any(|(seen, _)| *seen == n.id))
+            .map(|n| (n.id, self.departure_entry(n)))
+            .collect();
+        self.seen.extend(fresh);
+    }
+
+    /// Something in "To do" that "Clear all" would remove (its button is
+    /// greyed out otherwise).
+    pub fn clearable(&self) -> bool {
+        self.listed().any(|n| !n.kept_by_clear_all())
     }
 
     /// Record what became of `id` before it leaves the list some other way
@@ -1030,7 +1230,8 @@ impl Notifications {
 
     /// Put an entry of the history back in the list ("Put back in To do").
     pub fn restore(&mut self, e: &Entry) -> u64 {
-        let id = self.push(Kind::of_look(e.look), e.title.clone(), e.body.clone(), Data::None);
+        let data = e.room.map_or(Data::None, |setting| Data::GraphicsRoom(Some(setting)));
+        let id = self.push(Kind::of_look(e.look), e.title.clone(), e.body.clone(), data);
         if let Some(n) = self.list.iter_mut().find(|n| n.id == id) {
             n.time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(e.time);
             n.name_links = e.name_links.clone();
@@ -1073,20 +1274,26 @@ impl Notifications {
         self.seen = self
             .listed()
             // llDialog and llTextBox are temporary in-world prompts, not
-            // notifications the resident needs to search after answering them
-            .filter(|n| !script_prompt(&n.data))
-            .map(|n| {
-                let mut e = n.history_entry(if n.interactive() { Outcome::Ignored } else { Outcome::Read });
-                e.named = self.named.contains(&n.id);
-                if let Data::Inventory { object, .. } = n.data
-                    && !object.is_nil()
-                {
-                    e.follow = Follow::Inventory(object);
-                }
-                (n.id, e)
-            })
+            // notifications the resident needs to search after answering them;
+            // nor does a timer's name stay
+            .filter(|n| !leaves_no_history(&n.data))
+            .map(|n| (n.id, self.departure_entry(n)))
             .collect();
         gone
+    }
+
+    /// The history entry of a listed notification, should it leave without
+    /// a recorded answer: information read, an offer left unanswered
+    /// ignored.
+    fn departure_entry(&self, n: &Notification) -> Entry {
+        let mut e = n.history_entry(if n.interactive() { Outcome::Ignored } else { Outcome::Read });
+        e.named = self.named.contains(&n.id);
+        if let Data::Inventory { object, .. } = n.data
+            && !object.is_nil()
+        {
+            e.follow = Follow::Inventory(object);
+        }
+        e
     }
 
     /// Apply an answer: returns the messages to send and an URL to open.
@@ -1123,9 +1330,9 @@ impl Notifications {
         if matches!(&n.data, Data::Inventory { .. }) && !n.transient && !self.seen.iter().any(|(seen, _)| *seen == id) {
             self.seen.push((id, n.history_entry(outcome)));
         }
-        // a script prompt never enters `seen`, so take_departures would
+        // a script prompt or a timer never enters `seen`, so take_departures would
         // never collect its outcome
-        if !script_prompt(&n.data) {
+        if !leaves_no_history(&n.data) {
             self.outcomes.insert(id, outcome);
         }
         let mut out = Vec::new();
@@ -1205,6 +1412,11 @@ impl Notifications {
                     });
                 }
             }
+            // onClickIgnore answers with the plain template: no button is
+            // chosen (option -1), so callback_script_dialog (Second Life
+            // viewer, indra/newview/llviewermessage.cpp) sends nothing,
+            // where an empty text submitted is an empty reply
+            (Data::TextBox { .. }, Response::Ignore) => {}
             (Data::TextBox { sender, object, channel }, Response::SendText) => {
                 let mut label = n.text.clone();
                 clamp_text_box_reply(&mut label);
@@ -1244,7 +1456,7 @@ impl Notifications {
     /// Answer to a friendship offer (friendship_offer_callback): one made
     /// while we were offline goes through the region's capability, which
     /// needs who offered and our name instead of a transaction id.
-    fn friend_answer(&self, from: Uuid, tx: Uuid, offline: bool, accept: bool, calling_cards: Uuid) -> NetCommand {
+    pub(super) fn friend_answer(&self, from: Uuid, tx: Uuid, offline: bool, accept: bool, calling_cards: Uuid) -> NetCommand {
         if offline {
             NetCommand::AnswerOfflineFriendship {
                 from,
@@ -1300,6 +1512,11 @@ fn script_prompt(data: &Data) -> bool {
     matches!(data, Data::Dialog { .. } | Data::TextBox { .. })
 }
 
+/// What is gone once it leaves "To do", and is never saved.
+fn leaves_no_history(data: &Data) -> bool {
+    script_prompt(data) || matches!(data, Data::Timer)
+}
+
 /// What an answer did, for the history.
 pub(super) fn outcome_of(n: &Notification, r: &Response) -> Outcome {
     match r {
@@ -1315,6 +1532,7 @@ pub(super) fn outcome_of(n: &Notification, r: &Response) -> Outcome {
             _ if n.close_declines() => Outcome::Declined,
             _ => Outcome::Read,
         },
+        Response::Ignore => Outcome::Ignored,
         Response::OpenExperience(_) => Outcome::Read,
     }
 }
@@ -1417,6 +1635,106 @@ mod tests {
         assert!(n.list.is_empty());
     }
 
+    /// Objects that ask without end take each other's place, not that of an
+    /// offer nor of the alert that just came.
+    #[test]
+    fn a_flood_of_script_menus_never_costs_an_offer_or_an_alert() {
+        let mut n = Notifications::default();
+        let offer = n.push(
+            Kind::Friendship,
+            "Jane Doe",
+            "",
+            Data::RlvaQuery {
+                from: Uuid::from_u128(1),
+                exceptions: false,
+            },
+        );
+        let menus: Vec<u64> = (0..MAX + 20)
+            .map(|i| n.push(Kind::Url, format!("Menu {i}"), "", Data::Url("https://example.com".into())))
+            .collect();
+        let alert = n.push(Kind::Alert, "Region restart", "", Data::None);
+        let held = |n: &Notifications, id: u64| n.list.iter().any(|e| e.id == id);
+        assert_eq!(n.list.len(), MAX);
+        assert!(held(&n, offer) && held(&n, alert));
+        assert!(!held(&n, menus[0]) && held(&n, menus[MAX + 19]), "the oldest menus went");
+        // a friend online, a message do not take the place of a question
+        let mut full = Notifications::default();
+        let menus: Vec<u64> = (0..MAX)
+            .map(|i| full.push(Kind::Url, format!("Menu {i}"), "", Data::Url("https://example.com".into())))
+            .collect();
+        let who = Uuid::from_u128(500);
+        full.push_presence(who, "Jane Doe is online", true);
+        full.push_message(who, who, "Jane Doe", "Hello", false);
+        full.replace_complexity(Some(("Complexity".into(), String::new())), 10);
+        assert!(menus.iter().all(|id| held(&full, *id)));
+        // the next one that needs no answer goes before any question
+        let menu = n.push(Kind::Url, "Menu", "", Data::Url("https://example.com".into()));
+        assert!(held(&n, offer) && held(&n, menu) && !held(&n, alert));
+    }
+
+    /// A list full of offers: news that need no answer and a script's menu
+    /// never take the place of one, only another offer does.
+    #[test]
+    fn news_never_cost_a_waiting_offer() {
+        let mut n = Notifications::default();
+        let offer = |n: &mut Notifications, i: u128| {
+            let from = Uuid::from_u128(i);
+            n.push(Kind::Friendship, "Jane Doe", "", Data::RlvaQuery { from, exceptions: false })
+        };
+        let first = offer(&mut n, 1);
+        for i in 2..=MAX as u128 {
+            offer(&mut n, i);
+        }
+        let who = Uuid::from_u128(500);
+        n.push_presence(who, "Jane Doe is online", true);
+        n.push_message(who, who, "Jane Doe", "Hello", false);
+        n.push(Kind::Url, "Menu", "", Data::Url("https://example.com".into()));
+        n.replace_complexity(Some(("Complexity".into(), String::new())), 10);
+        assert_eq!(n.list.len(), MAX);
+        assert_eq!(n.list[0].id, first);
+        assert!(n.list.iter().all(|e| matches!(e.data, Data::RlvaQuery { .. })));
+        let last = offer(&mut n, 200);
+        assert_eq!(n.list.len(), MAX);
+        assert!(n.list[0].id != first && n.list[MAX - 1].id == last);
+    }
+
+    /// A full list loses nothing to the radio, whatever it is full of, and
+    /// the song that plays stays when something else arrives (#7765).
+    #[test]
+    fn a_song_never_costs_another_notice() {
+        let news = |_: u128| Data::None;
+        let menu = |_: u128| Data::Url("https://example.com".into());
+        let offer = |i: u128| Data::RlvaQuery {
+            from: Uuid::from_u128(i),
+            exceptions: false,
+        };
+        let kinds: [&dyn Fn(u128) -> Data; 3] = [&news, &menu, &offer];
+        for data in kinds {
+            let mut n = Notifications::default();
+            let songs = |n: &Notifications| n.list.iter().filter(|e| matches!(e.data, Data::Song)).count();
+            // the song first, so that it is the oldest of the full list
+            n.play_song("Now playing", "Low Tide - Lanterns");
+            let ids: Vec<u64> = (1..=MAX as u128).map(|i| n.push(Kind::Info, "Notice", "", data(i))).collect();
+            let others = |n: &Notifications| {
+                n.list
+                    .iter()
+                    .filter(|e| !matches!(e.data, Data::Song))
+                    .map(|e| e.id)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!((others(&n), songs(&n)), (ids.clone(), 1));
+            n.push(Kind::Info, "One more", "", data(500));
+            assert_eq!((others(&n).len(), songs(&n)), (MAX, 1), "one of the others went, not the song");
+            let ids = others(&n);
+            for i in 0..5 {
+                n.play_song("Now playing", format!("Song {i}"));
+                assert_eq!((others(&n), songs(&n)), (ids.clone(), 1));
+            }
+            n.end_song();
+            assert_eq!((others(&n), songs(&n)), (ids, 0));
+        }
+    }
+
     #[test]
     fn script_menus_stay_in_todo_but_do_not_enter_history() {
         let mut n = Notifications::default();
@@ -1437,6 +1755,31 @@ mod tests {
         assert!(n.take_departures().is_empty());
         n.list.clear();
         assert!(n.take_departures().is_empty());
+    }
+
+    /// Quick Find's promise: what is typed there, a timer's name included,
+    /// is written to no file.
+    #[test]
+    fn a_timer_s_notice_leaves_no_history_nor_outcome() {
+        let mut n = Notifications::default();
+        let mut departures = |ends: fn(&mut Notifications, u64), seen: bool| {
+            let id = n.push(Kind::Info, "Timer ended: tea", "5 minutes", Data::Timer);
+            assert_eq!(n.listed().filter(|n| n.id == id && !n.interactive()).count(), 1, "under the bell");
+            if seen {
+                assert!(n.take_departures().is_empty());
+            }
+            ends(&mut n, id);
+            assert_eq!(n.listed().count(), 0);
+            assert!(n.outcomes.is_empty());
+            n.take_departures().len()
+        };
+        let dismiss: fn(&mut Notifications, u64) = |n, id| {
+            n.respond(id, Response::Dismiss, |_| Uuid::nil(), Uuid::nil());
+        };
+        for seen in [true, false] {
+            assert_eq!(departures(dismiss, seen), 0, "closed");
+            assert_eq!(departures(|n, _| n.clear_all(), seen), 0, "Clear all");
+        }
     }
 
     #[test]
@@ -1479,6 +1822,40 @@ mod tests {
         assert!(n.list.is_empty());
         assert!(n.take_departures().is_empty());
         assert!(n.outcomes.is_empty());
+    }
+
+    /// #6905: Ignore drops an llTextBox and the text typed in it and sends
+    /// nothing, where Send with nothing typed sends an empty reply.
+    #[test]
+    fn an_ignored_text_box_sends_nothing_even_with_text_typed() {
+        for typed in ["", "Rex"] {
+            let mut n = Notifications::default();
+            let mut text_box = || {
+                let id = n.push(
+                    Kind::Script,
+                    "Prompt",
+                    "Name your pet",
+                    Data::TextBox {
+                        sender: ([127, 0, 0, 1], 13000).into(),
+                        object: Uuid::from_u128(5),
+                        channel: 0,
+                    },
+                );
+                n.list.iter_mut().find(|x| x.id == id).expect("text box").text = typed.into();
+                id
+            };
+            let (ignored, sent) = (text_box(), text_box());
+            let (cmds, url) = n.respond(ignored, Response::Ignore, |_| Uuid::nil(), Uuid::nil());
+            assert!(cmds.is_empty() && url.is_none(), "{typed:?}: {cmds:?}");
+            assert_eq!(n.list.iter().map(|x| x.id).collect::<Vec<_>>(), vec![sent]);
+            let (cmds, _) = n.respond(sent, Response::SendText, |_| Uuid::nil(), Uuid::nil());
+            assert!(
+                matches!(&cmds[..], [NetCommand::ScriptDialogReply { label, .. }] if label == typed),
+                "{typed:?}: {cmds:?}"
+            );
+            assert!(n.list.is_empty() && n.outcomes.is_empty());
+            assert!(n.take_departures().is_empty());
+        }
     }
 
     /// #2832: an llTextBox reply keeps its lines, with `\n` line ends, and
@@ -1624,6 +2001,233 @@ mod tests {
             let (cmds, _) = n.respond(id, Response::Accept, |_| Uuid::nil(), cards);
             assert!(matches!(&cmds[..], [NetCommand::SendImDialog { dialog: im::GROUP_INVITATION_ACCEPT, id, .. }] if *id == tx));
         }
+    }
+
+    /// "Clear all" (#6326) empties "To do" like the reference viewers'
+    /// "Close all": what the well holds leaves unanswered (nothing accepted
+    /// nor declined), while the offers answered from a conversation and the
+    /// windows the well never holds (a script's menu, a region restart, a
+    /// content rating prompt, a new version) stay.
+    #[test]
+    fn clear_all_leaves_well_notices_unanswered_and_keeps_conversation_offers() {
+        let mut n = Notifications::default();
+        let (from, tx, object) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let group = Uuid::from_u128(4);
+        n.push(Kind::Info, "Lune paid you L$50", "", Data::None);
+        n.push(
+            Kind::Group,
+            "Join Aurora Builders",
+            "",
+            Data::Group {
+                group,
+                tx,
+                offline: false,
+                fee: 0,
+                confirming: false,
+            },
+        );
+        n.push(
+            Kind::Group,
+            "Notice with a gift",
+            "",
+            Data::GroupNotice {
+                group,
+                attachment: Some(NoticeAttachment {
+                    from,
+                    tx,
+                    name: "Lantern".into(),
+                    asset_type: 6,
+                    saved: false,
+                }),
+            },
+        );
+        let friend = n.push(
+            Kind::Friendship,
+            "Orion offers friendship",
+            "",
+            Data::Friend { from, tx, offline: false },
+        );
+        let lure = n.push(
+            Kind::Teleport,
+            "Orion offers a teleport",
+            "",
+            Data::Lure {
+                from,
+                invite: 7,
+                change_rating: false,
+            },
+        );
+        let offer = n.push(
+            Kind::Inventory,
+            "Orion gives you a lantern",
+            "",
+            Data::Inventory {
+                from,
+                tx,
+                asset_type: 6,
+                object,
+                task: false,
+                task_offer: None,
+            },
+        );
+        let rlva = n.push(
+            Kind::Permissions,
+            "Orion asks for your restrictions",
+            "",
+            Data::RlvaQuery { from, exceptions: false },
+        );
+        let dialog = n.push(
+            Kind::Script,
+            "Menu",
+            "",
+            Data::Dialog {
+                sender: std::net::SocketAddr::from(([127, 0, 0, 1], 13000)),
+                object,
+                object_name: "Board".into(),
+                own_object: false,
+                channel: -5,
+                buttons: vec!["OK".into()],
+            },
+        );
+        let restart = n.push(Kind::Alert, "Region restart", "", Data::RegionRestart);
+        let rating = n.push(
+            Kind::Teleport,
+            "Teleport stopped by the content rating",
+            "",
+            Data::MaturityChange {
+                rating: 21,
+                prompt: super::super::teleport_access::Prompt::ChangeAndReteleport,
+            },
+        );
+        let update = n.push(
+            Kind::Info,
+            "New version",
+            "",
+            Data::Update {
+                ready: true,
+                blocked: false,
+            },
+        );
+        assert!(n.take_departures().is_empty());
+        assert!(n.clearable());
+        n.clear_all();
+        let left: Vec<u64> = n.list.iter().map(|x| x.id).collect();
+        assert_eq!(left, vec![friend, lure, offer, rlva, dialog, restart, rating, update]);
+        assert!(!n.clearable(), "nothing left that Clear all removes: the button greys out");
+        let gone = n.take_departures();
+        assert_eq!(gone.len(), 3);
+        let outcome = |title: &str| gone.iter().find(|e| e.title.starts_with(title)).map(|e| e.outcome);
+        assert_eq!(outcome("Lune"), Some(Outcome::Read));
+        assert_eq!(outcome("Join"), Some(Outcome::Ignored));
+        assert_eq!(outcome("Notice"), Some(Outcome::Ignored));
+    }
+
+    #[test]
+    fn clear_all_keeps_the_cost_question_of_a_group_being_joined() {
+        let mut n = Notifications::default();
+        let invitation = |group: u128, fee: i32| Data::Group {
+            group: Uuid::from_u128(group),
+            tx: Uuid::from_u128(2),
+            offline: false,
+            fee,
+            confirming: false,
+        };
+        let paid = n.push(Kind::Group, "Join Aurora Builders", "", invitation(4, 50));
+        n.push(Kind::Group, "Join Aurora Friends", "", invitation(5, 50));
+        // Accept was pressed on the first one only
+        let question = n.ask_group_fee(paid).expect("an invitation with a fee asks");
+        n.clear_all();
+        let left: Vec<u64> = n.list.iter().map(|x| x.id).collect();
+        assert_eq!(left, vec![question]);
+        assert!(!n.clearable());
+    }
+
+    #[test]
+    fn clear_all_keeps_the_history_of_a_notice_from_the_same_frame() {
+        // the invitation arrives in the frame of the click: take_departures
+        // has not seen it yet, and it must still reach the history
+        let mut n = Notifications::default();
+        n.push(
+            Kind::Group,
+            "Join Aurora Builders",
+            "",
+            Data::Group {
+                group: Uuid::from_u128(4),
+                tx: Uuid::from_u128(2),
+                offline: false,
+                fee: 0,
+                confirming: false,
+            },
+        );
+        n.push(Kind::Info, "Lune paid you L$50", "", Data::None);
+        n.clear_all();
+        assert!(n.list.is_empty());
+        let gone = n.take_departures();
+        let outcome = |title: &str| gone.iter().find(|e| e.title.starts_with(title)).map(|e| e.outcome);
+        assert_eq!(outcome("Join"), Some(Outcome::Ignored));
+        assert_eq!(outcome("Lune"), Some(Outcome::Read));
+    }
+
+    /// The notice that ray tracing is paused keeps its button when it is put
+    /// back in "To do", also from a history file; one without a button, and
+    /// one an older viewer wrote, come back without.
+    #[test]
+    fn a_notice_put_back_keeps_the_setting_its_button_opens() {
+        use crate::room_setting::RoomSetting;
+        for setting in [None, Some(RoomSetting::RenderScale), Some(RoomSetting::DlssMode)] {
+            let mut n = Notifications::default();
+            n.push(Kind::Alert, "Paused", "Lower it.", Data::GraphicsRoom(setting));
+            n.take_departures();
+            n.clear_info();
+            let gone = n.take_departures();
+            assert_eq!(gone.len(), 1);
+            let saved = serde_json::to_value(&gone[0]).expect("json");
+            assert_eq!(saved.get("room").is_some(), setting.is_some(), "written only where there is one");
+            let read: Entry = serde_json::from_value(saved).expect("entry");
+            let back = n.restore(&read);
+            let data = n.list.iter().find(|x| x.id == back).map(|x| &x.data);
+            match setting {
+                Some(s) => assert!(matches!(data, Some(Data::GraphicsRoom(Some(r))) if *r == s), "{data:?}"),
+                None => assert!(matches!(data, Some(Data::None)), "{data:?}"),
+            }
+        }
+        let older: Entry = serde_json::from_str(r#"{"time":1,"title":"Paused","follow":"restore"}"#).expect("entry");
+        assert_eq!(older.room, None);
+    }
+
+    /// One song at a time in "To do", never counted: the one before is in
+    /// the history, and so is the last one once the music stops (#7765).
+    #[test]
+    fn a_song_takes_the_place_of_the_one_before() {
+        let songs = |n: &Notifications| n.listed().map(|x| x.body.clone()).collect::<Vec<_>>();
+        let bodies = |gone: Vec<Entry>| gone.into_iter().map(|e| e.body).collect::<Vec<_>>();
+        let mut n = Notifications::default();
+        n.play_song("Now playing", "Low Tide - Lanterns");
+        assert_eq!((songs(&n), n.unread()), (vec!["Low Tide - Lanterns".to_owned()], 0));
+        assert!(n.take_departures().is_empty());
+        n.play_song("Now playing", "Kite Season - Open Skies");
+        assert_eq!((songs(&n), n.unread()), (vec!["Kite Season - Open Skies".to_owned()], 0));
+        let gone = n.take_departures();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].body, "Low Tide - Lanterns");
+        // over: read, and not to be put back in "To do"
+        assert_eq!((gone[0].outcome, &gone[0].follow), (Outcome::Read, &Follow::None));
+        // what is not a song still counts, and a song leaves it alone
+        let paid = n.push(Kind::Info, "Lune paid you L$50", "", Data::None);
+        assert_eq!(n.unread(), 1);
+        n.take_departures();
+        // two songs before the next look: the first is not lost
+        n.play_song("Now playing", "Velvet Static - Night Drive");
+        n.play_song("Now playing", "The Quiet Harbour - Paper Boats");
+        assert_eq!(
+            bodies(n.take_departures()),
+            vec!["Kite Season - Open Skies".to_owned(), "Velvet Static - Night Drive".to_owned()]
+        );
+        n.end_song();
+        assert_eq!(bodies(n.take_departures()), vec!["The Quiet Harbour - Paper Boats".to_owned()]);
+        assert_eq!(n.listed().map(|x| x.id).collect::<Vec<_>>(), vec![paid]);
+        n.end_song();
+        assert!(n.take_departures().is_empty());
     }
 
     /// What leaves the list goes to the history with its outcome; a

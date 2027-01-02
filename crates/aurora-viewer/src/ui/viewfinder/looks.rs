@@ -3,13 +3,12 @@
 //! the photo's frame, which leaves the scene as it is on its left
 //! (`snapshot::looks`).
 
-use super::{Out, Viewfinder, bold, keep_keys, shadow_text, widgets};
+use super::{Out, Viewfinder, bold, dock_left, keep_keys, shadow_text, side_panel, widgets};
 use crate::snapshot::Settings;
 use crate::theme::Palette;
 use crate::ui::snapshot::SnapshotUi;
 use egui::{Align2, Id, Order, Pos2, Rect, Sense, Stroke, Vec2};
 
-const WIDTH: f32 = 360.0;
 /// The cards' room at the least before they scroll: two closed cards.
 const HEAD_ROOM: f32 = 88.0;
 /// The editor's height at most; the room its title row and margins take
@@ -17,6 +16,9 @@ const HEAD_ROOM: f32 = 88.0;
 const MAX_HEIGHT: f32 = 860.0;
 const TITLE_ROOM: f32 = 56.0;
 const BOTTOM_ROOM: f32 = 24.0 + TITLE_ROOM;
+/// The seconds the panel stays aside once a scripted object's window went: a
+/// menu's button often brings the next menu.
+const ASIDE: f64 = 1.5;
 
 impl Viewfinder {
     /// The panel, left of the dock: the looks editor.
@@ -33,13 +35,19 @@ impl Viewfinder {
         // it grows and shrinks from its bottom only (centred, it moved at
         // both ends with every change of height)
         let id = Id::unique("vf_looks");
-        let width = WIDTH + 24.0;
-        let default = Pos2::new(screen.right() - 84.0 - width, (screen.top() + 60.0).max(screen.center().y - 440.0));
+        let width = side_panel::OUTER;
+        // (the first time, where the other panels open)
+        let default = Pos2::new(dock_left(screen, self.columns) - width, screen.top() + side_panel::TOP);
         // kept on the screen by its width and its title, whatever its height
         let grip = Vec2::new(width, TITLE_ROOM);
+        let aside = self.looks_steps_aside(ctx);
         let pos = match self.looks_drag {
             Some(dragged) => crate::ui::photo_reel::tray_place(None, screen, grip, dragged),
-            None => crate::ui::photo_reel::tray_place(s.viewfinder.filters_at, screen, grip, default),
+            None => {
+                let at = self.looks_from.or(s.viewfinder.filters_at);
+                let own = crate::ui::photo_reel::tray_place(at, screen, grip, default);
+                if aside { self.clear_of_notices(screen, own) } else { own }
+            }
         };
         // the editor reaches down to the screen's bottom at most
         let height = (screen.bottom() - pos.y - BOTTOM_ROOM).clamp(HEAD_ROOM * 4.0, MAX_HEIGHT);
@@ -50,20 +58,11 @@ impl Viewfinder {
             .current_pos(pos)
             .show(ctx, |ui| {
                 widgets::overlay(ui, p, egui::Margin::same(12), |ui| {
-                    ui.set_width(WIDTH);
+                    ui.set_width(side_panel::WIDTH);
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(aurora_i18n::tr!("photo-looks"))
-                                .font(bold(ctx, 14.0))
-                                .color(p.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if widgets::icon_button(ui, p, "x", aurora_i18n::tr!("common-close"), true) {
-                                self.looks = false;
-                            }
-                        });
-                    });
+                    if side_panel::title(ui, p, aurora_i18n::tr!("photo-looks")) {
+                        self.looks = false;
+                    }
                     // the catalogue about two fifths of the room
                     let list_height = (height * 0.42).clamp(150.0, 380.0);
                     let mut actions = Vec::new();
@@ -94,8 +93,25 @@ impl Viewfinder {
             && let Some(dragged) = self.looks_drag.take()
         {
             let kept = crate::ui::photo_reel::tray_place(None, screen, grip, dragged);
+            self.looks_from = None;
             s.viewfinder.filters_at = Some(crate::ui::photo_reel::tray_fraction(kept, screen));
         }
+    }
+
+    /// Whether the panel leaves the scripted objects' windows their room this
+    /// frame. It changes only with no button pressed: a slider held would
+    /// take another value as the panel moves under the pointer (the frame of
+    /// the release still reads it).
+    fn looks_steps_aside(&mut self, ctx: &egui::Context) -> bool {
+        let (now, held) = ctx.input(|i| (i.time, i.pointer.any_down() || i.pointer.any_released()));
+        if !held {
+            self.looks_aside = if self.notices.is_some() {
+                Some(now)
+            } else {
+                self.looks_aside.filter(|since| now - since < ASIDE)
+            };
+        }
+        self.looks_aside.is_some()
     }
 
     /// The look pointed at in the catalogue, named over the photo while it
@@ -193,3 +209,7 @@ impl Viewfinder {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "looks_tests.rs"]
+mod tests;

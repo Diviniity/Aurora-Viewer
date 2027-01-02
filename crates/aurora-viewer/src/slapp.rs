@@ -140,6 +140,9 @@ pub enum Blocked {
     AddFolder,
     RemoveFolder,
     Balance,
+    /// A command that a web page outside Second Life's own does not have
+    /// (`web_view::page_action`).
+    FromPage,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,6 +192,22 @@ pub enum AppLink {
     /// Any other command, or one whose arguments are wrong: the Legacy
     /// Viewer says UnsupportedCommandSLURL.
     Unsupported,
+}
+
+impl AppLink {
+    /// It opens a window of the viewer's, which the photo mode does not draw
+    /// (`App::photo_window_waits`).
+    pub fn opens_window(&self) -> bool {
+        match self {
+            // (a block is done at once; lifting one asks: `App::run_agent_verb`)
+            AppLink::Agent { verb, .. } => !matches!(
+                verb,
+                AgentVerb::Mute | AgentVerb::Unmute | AgentVerb::Block(_) | AgentVerb::Unblock(_)
+            ),
+            AppLink::Chat { .. } | AppLink::Blocked(_) | AppLink::Unsupported => false,
+            _ => true,
+        }
+    }
 }
 
 /// `%XX` decoded (LLURI::unescape: `+` stays a `+`).
@@ -459,6 +478,45 @@ mod tests {
         }
         for path in ["", ".secret", "bad..path", "chat/other", "contains space"] {
             assert!(preference_link(path).is_none(), "{path}");
+        }
+    }
+
+    /// The links that show nothing over the photo mode say so; those that act,
+    /// speak or are refused do not.
+    #[test]
+    fn a_link_that_opens_a_window_is_told_from_one_that_acts() {
+        let id = uid();
+        for link in [
+            AppLink::Group(id),
+            AppLink::Experience(id),
+            AppLink::Parcel(id),
+            AppLink::InventoryShow,
+            AppLink::Preferences("chat".into()),
+        ] {
+            assert!(link.opens_window(), "{link:?}");
+        }
+        let chat = AppLink::Chat {
+            channel: 1,
+            text: "hi".into(),
+        };
+        for link in [chat, AppLink::Unsupported] {
+            assert!(!link.opens_window(), "{link:?}");
+        }
+        // a resident's: a conversation, a payment or a question opens, a block
+        // is done at once (lifting one asks first: `run_agent_verb`)
+        let opens = |verb: AgentVerb| AppLink::Agent { id, verb }.opens_window();
+        for verb in [
+            AgentVerb::Im,
+            AgentVerb::Pay,
+            AgentVerb::OfferTeleport,
+            AgentVerb::RequestFriend,
+            AgentVerb::RemoveFriend,
+            AgentVerb::ReportAbuse,
+        ] {
+            assert!(opens(verb.clone()), "{verb:?}");
+        }
+        for verb in [AgentVerb::Mute, AgentVerb::Unmute, AgentVerb::Block("Cube".into())] {
+            assert!(!opens(verb.clone()), "{verb:?}");
         }
     }
 

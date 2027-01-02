@@ -33,7 +33,7 @@
 //! stay in the thread. The texts are the classic lines' (`chat_text_marked`:
 //! links, places, mentions, emoji, find highlights, selection).
 
-use super::{LineEnv, Mark, chat_text_bracketed, chat_text_marked, hhmm, history_tone, line_name_menu, sender_name, view};
+use super::{LineEnv, Mark, chat_text_bracketed, hhmm, history_tone, line_name_menu, sender_name, view};
 use crate::theme::Palette;
 use crate::ui::fonts::chat_size;
 use crate::world::chat_log::format::Slt;
@@ -236,6 +236,11 @@ struct Who {
 }
 
 impl Who {
+    fn is_moderator(&self, source: uuid::Uuid, moderators: Option<&HashSet<uuid::Uuid>>) -> bool {
+        let avatar = if self.logged { source } else { self.avatar };
+        !self.object && !avatar.is_nil() && moderators.is_some_and(|m| m.contains(&avatar))
+    }
+
     fn of(env: &LineEnv, line: &ChatLine) -> Who {
         let logged = line.origin != Origin::Live;
         let object = matches!(line.kind, ChatKind::Object(_) | ChatKind::ObjectIm);
@@ -270,7 +275,7 @@ fn name_color(env: &LineEnv, th: &Thread, line: &ChatLine, who: &Who) -> Color32
     if let Some(tone) = history_tone(p, line.origin) {
         return tone;
     }
-    if !who.object && th.moderators.is_some_and(|m| m.contains(&line.source)) {
+    if who.is_moderator(line.source, th.moderators) {
         return p.violet_light;
     }
     crate::ui::colors::sender_color(line)
@@ -300,7 +305,7 @@ fn tags(ui: &mut egui::Ui, p: &Palette, th: &Thread, line: &ChatLine, who: &Who)
     }
     if who.object {
         tag(ui, aurora_i18n::tr!("ui-chat-tag-object"), Some(p.raised), p.muted);
-    } else if th.moderators.is_some_and(|m| m.contains(&line.source)) {
+    } else if who.is_moderator(line.source, th.moderators) {
         tag(
             ui,
             aurora_i18n::tr!("ui-chat-tag-moderator"),
@@ -441,6 +446,9 @@ fn roomy_row(
                             line,
                             names: env.names,
                             menu: env.menu,
+                            color: None,
+                            emphasis: None,
+                            underline: false,
                         },
                         &action,
                         size,
@@ -449,19 +457,7 @@ fn roomy_row(
                         mark,
                     );
                 } else {
-                    chat_text_marked(
-                        ui,
-                        p,
-                        env.emoji,
-                        env.world,
-                        line.wording(env.names),
-                        env.want_names,
-                        &visible,
-                        size,
-                        color,
-                        emphasis,
-                        mark,
-                    );
+                    super::quote::message(ui, env, line, &visible, size, color, emphasis, mark);
                 }
             }
             super::previews::cards(ui, env, line, &text);
@@ -566,6 +562,9 @@ fn compact_row(
                             line,
                             names: env.names,
                             menu: env.menu,
+                            color: None,
+                            emphasis: None,
+                            underline: false,
                         },
                         &action,
                         size,
@@ -574,19 +573,7 @@ fn compact_row(
                         mark,
                     );
                 } else {
-                    chat_text_marked(
-                        ui,
-                        p,
-                        env.emoji,
-                        env.world,
-                        line.wording(env.names),
-                        env.want_names,
-                        &visible,
-                        size,
-                        color,
-                        emphasis,
-                        mark,
-                    );
+                    super::quote::message(ui, env, line, &visible, size, color, emphasis, mark);
                 }
             });
             super::previews::cards(ui, env, line, &text);
@@ -613,7 +600,9 @@ fn picture(ui: &mut egui::Ui, env: &mut LineEnv, line: &ChatLine, name: &str, wh
         super::line_object_sender(cube.on_hover_text(name), p, env.world, line, env.menu);
         return;
     }
-    if !who.avatar.is_nil() {
+    // asked for once in sight, not while the row is only measured
+    // (`draw_line`)
+    if !who.avatar.is_nil() && ui.is_visible() {
         env.wanted.insert(who.avatar);
     }
     crate::ui::widgets::avatar_disc(ui, p, rect, env.pics.get(&who.avatar), name, who.logged);
@@ -791,9 +780,7 @@ pub(super) fn message_menu(ui: &mut egui::Ui, env: &LineEnv, th: &mut Thread, ta
     }
     if crate::ui::menu::item(ui, p, "quote-filled", aurora_i18n::tr!("ui-chat-quote-message")) {
         let (text, _, _) = body(env, line, &name);
-        // the field holds one line: the quote, then the answer after it
-        let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        th.out.push(ThreadAction::Quote(format!("> {one_line} ")));
+        th.out.push(ThreadAction::Quote(super::quote::of(line.kind, &text)));
     }
     if !who.avatar.is_nil() {
         crate::ui::menu::separator(ui, p);
@@ -861,6 +848,32 @@ mod tests {
             // assertions ask (the merge queue's test profile)
             ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn moderator_badges_use_the_resolved_live_author() {
+        let me = uuid::Uuid::from_u128(1);
+        let other = uuid::Uuid::from_u128(2);
+        let member = uuid::Uuid::from_u128(3);
+        let nil = uuid::Uuid::nil();
+        let moderators: HashSet<_> = [me, other].into_iter().collect();
+
+        let author = |avatar, object, logged| Who {
+            avatar,
+            object,
+            logged,
+            mark: None,
+        };
+
+        assert!(author(me, false, false).is_moderator(nil, Some(&moderators)));
+        assert!(author(other, false, false).is_moderator(other, Some(&moderators)));
+        assert!(!author(member, false, false).is_moderator(member, Some(&moderators)));
+        assert!(!author(member, false, false).is_moderator(nil, Some(&moderators)));
+        assert!(!author(me, false, false).is_moderator(nil, None));
+        assert!(!author(nil, false, false).is_moderator(other, Some(&moderators)));
+        assert!(!author(other, true, false).is_moderator(other, Some(&moderators)));
+        assert!(!author(me, false, true).is_moderator(nil, Some(&moderators)));
+        assert!(author(other, false, true).is_moderator(other, Some(&moderators)));
     }
 
     #[test]
